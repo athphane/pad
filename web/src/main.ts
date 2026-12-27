@@ -234,7 +234,19 @@ function openNotes() {
 
 let answering: AbortController | null = null
 
+/** Offers to ask only if the server has an API key, and only what it has one for. */
+async function loadEngines() {
+  const names = { claude: "Claude", openai: "OpenAI" }
+  const engines = await api.engines()
+  const last = localStorage.getItem("pad:engine")
+  const select = $<HTMLSelectElement>("ask-engine")
+  select.replaceChildren(...engines.map(e => new Option(names[e], e, false, e === last)))
+  select.hidden = engines.length < 2
+  $("open-ask").hidden = engines.length === 0
+}
+
 function openAsk() {
+  if ($("open-ask").hidden) return
   const d = $<HTMLDialogElement>("ask")
   if (d.open) return d.close()
   const { empty } = view.state.selection.main
@@ -313,6 +325,7 @@ function listen() {
 /** Fetches first, then sends whatever this device wrote while it was away. */
 async function catchUp() {
   await refresh()
+  await loadEngines().catch(failed)
   await sync()
   for (const id of NoteSync.unsynced(store)) {
     if (id === note.id) continue
@@ -368,7 +381,6 @@ document.addEventListener("visibilitychange", () => {
 
 const noteInUrl = () => /^\/n\/([a-z0-9-]{8,40})$/.exec(location.pathname)?.[1] ?? null
 
-$<HTMLSelectElement>("ask-engine").value = localStorage.getItem("pad:engine") ?? "claude"
 const token = /^#([0-9a-f]{48})$/.exec(location.hash)?.[1]
 if (token) history_.replaceState(null, "", location.pathname)
 openNote(noteInUrl(), false)

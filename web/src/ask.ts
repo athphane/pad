@@ -5,7 +5,7 @@ import type { EditorView } from "@codemirror/view"
 /** How much of a long note goes along with a prompt, split around the cursor. */
 const CONTEXT = 60_000
 
-/** The prompt sent to the CLI: the request, and the note with the cursor or selection marked. */
+/** The prompt for the model: the request, and the note with the cursor or selection marked. */
 export function promptFor(state: EditorState, request: string): string {
   const { from, to } = state.selection.main
   const before = state.sliceDoc(Math.max(0, from - CONTEXT), from)

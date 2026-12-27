@@ -1,0 +1,21 @@
+services:
+  pad:
+    image: ghcr.io/athphane/pad:latest
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      # This machine only. Put Tailscale or another HTTPS proxy in front for other devices.
+      - "127.0.0.1:4747:4747"
+    volumes:
+      - notes:/data
+    environment:
+      # Either lets phones and browsers use Ask. The desktop app needs neither. Set them in `.env`.
+      ANTHROPIC_API_KEY:
+      OPENAI_API_KEY:
+      # Other models than the server's own choice.
+      ANTHROPIC_MODEL:
+      OPENAI_MODEL:
+
+volumes:
+  notes:

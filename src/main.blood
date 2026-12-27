@@ -46,7 +46,6 @@ priv fn open_data(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
         if (try std.path.parent(dir)) is .Ok(up) { std.sys.Fs.make_dir_all(up)? }
         std.sys.Fs.create_dir_mode(dir, 0o700)?
     }
-    std.sys.Fs.make_dir_all("$dir/run")?
 }
 
 priv fn serve(args: Cli) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
@@ -58,6 +57,8 @@ priv fn serve(args: Cli) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } 
     let assets: Vec<Asset> = if args.web is .None && !(std.sys.Fs.exists(web) ?? false) { [] } else {
         load_assets(web) catch { std.sys.IoError { kind, .. } => fail Stop { message: "no web client in $web ($kind). Build it, or pass another folder" } }
     }
+    let apis: Apis = read_apis()
+    let engines: Vec<str> = apis.names()
     try {
         let config = http.ServerConfig {
             addr: if args.all_interfaces { http.ANY_ADDR } else { http.LOOPBACK },
@@ -69,8 +70,9 @@ priv fn serve(args: Cli) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } 
         provide {
             http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 8192 }),
             Notes.Disk(dir),
-            Ai.Cli("$dir/run"),
-            Exchange.Pad(token, assets),
+            http.DnsLookup,
+            Ai.Api(apis),
+            Exchange.Pad(token, assets, engines),
             http.Ticker.None,
             http.WorkerLane.None,
             http.PipeLane.None,

@@ -14,6 +14,11 @@ const fontName = (file: string) => `/c-${version}-${file}`
 for (const file of await readdir(join(katex, "dist/fonts")))
   if (file.endsWith(".woff2")) await cp(join(katex, "dist/fonts", file), join(dist, fontName(file)))
 
+// The Dhivehi font. Its name carries a hash, because the server lets browsers keep these files for good.
+const faruma = await Bun.file(join(root, "fonts/faruma.woff2")).bytes()
+const farumaName = `/c-faruma-${Bun.hash(faruma).toString(36)}.woff2`
+await Bun.write(join(dist, farumaName), faruma)
+
 const result = await Bun.build({
   external: ["/c-*"],
   entrypoints: [join(root, "src/main.ts"), join(root, "src/style.css")],
@@ -24,12 +29,16 @@ const result = await Bun.build({
   naming: { entry: "c-[name]-[hash].[ext]", chunk: "c-[hash].[ext]", asset: "c-[name]-[hash].[ext]" },
   plugins: [
     {
-      name: "katex-woff2-only",
+      name: "font-files",
       setup(b) {
         b.onLoad({ filter: /katex\.min\.css$/ }, async ({ path }) => ({
           contents: (await Bun.file(path).text())
             .replace(/,\s*url\([^)]+\.(?:woff|ttf)\)\s*format\("[a-z]+"\)/g, "")
             .replace(/url\(fonts\/([^)]+)\)/g, (_, file: string) => `url(${fontName(file)})`),
+          loader: "css",
+        }))
+        b.onLoad({ filter: /src\/style\.css$/ }, async ({ path }) => ({
+          contents: (await Bun.file(path).text()).replace("/c-faruma.woff2", farumaName),
           loader: "css",
         }))
       },

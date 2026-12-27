@@ -1,0 +1,7 @@
+*
+!package.blood
+!package.lock
+!src
+!web
+web/dist
+web/node_modules

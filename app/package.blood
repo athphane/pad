@@ -19,7 +19,11 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
     ]
     /// The ruler measures text through the window host of `ui`.
-    ffi: .Some { value: Ffi { symbols: [] } }
+    ffi: .Some { value: Ffi {
+        symbols: []
+        // Without this a console opens next to the window.
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    } }
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

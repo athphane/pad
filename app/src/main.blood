@@ -4,13 +4,20 @@ namespace desk
 @derive(cli.Command)
 priv struct Cli {
     @cli.Command(last_wins: true, value_name: "LINK", help: "the link the server prints when it starts") connect: Option<str>,
-    @cli.Command(last_wins: true, value_name: "DIR", help: "where this device keeps its notes (default: ~/.local/share/pad-app)") data: Option<str>,
+    @cli.Command(last_wins: true, value_name: "DIR", help: "where this device keeps its notes (default: ~/.local/share/pad-app, or %LOCALAPPDATA%\\pad-app on Windows)") data: Option<str>,
     @cli.Command(last_wins: true, value_name: "N", help: "draw the limit line after N characters, or 0 for none; remembered (default: 80)") limit: Option<u64>,
     @cli.Command(last_wins: true, value_name: "light|dark", help: "colours for this run only; the button at the top right remembers its own") theme: Option<str>,
 }
 
-/// Whether the desktop asks for dark colours, from its settings portal.
+/// Whether the desktop asks for dark colours, from its settings portal or the Windows registry.
 priv fn wants_dark() -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        let ask = std.sys.command("reg")
+        for a in ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme"] { std.sys.arg(mut ask, a) }
+        std.sys.timeout(mut ask, 1_000_000_000)
+        let said = std.sys.Process.run_status(ask) catch { std.sys.IoError { .. } => return false }
+        return said.stdout.trim().ends_with("0x0")
+    }
     let cmd = std.sys.command("busctl")
     for a in ["--user", "call", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "Read", "ss", "org.freedesktop.appearance", "color-scheme"] { std.sys.arg(mut cmd, a) }
     std.sys.timeout(mut cmd, 1_000_000_000)
@@ -18,11 +25,12 @@ priv fn wants_dark() -> bool needs { std.sys.Process } {
     out.stdout.trim().ends_with("u 1")
 }
 
-/// The maths font sits next to the program.
-priv fn math_font() -> str needs { std.sys.Process, std.sys.Fs } {
+/// A font that comes with the app and sits next to the program.
+priv fn own_font(name: str) -> str needs { std.sys.Process, std.sys.Fs } {
     let me: str = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return "" }
-    let dir: str = me[..me.rfind("/") ?? 0].clone()
-    for path in ["$dir/pad-math.ttf", "$dir/../share/pad/pad-math.ttf", "$dir/../app/fonts/pad-math.ttf"] {
+    let slash: str = if std.os.target() is .Windows { "\\" } else { "/" }
+    let dir: str = me[..me.rfind(slash) ?? 0].clone()
+    for path in ["$dir/$name", "$dir/../share/pad/$name", "$dir/../app/fonts/$name"] {
         if (std.sys.Fs.exists(path) ?? false) { return path.clone() }
     }
     ""
@@ -30,10 +38,27 @@ priv fn math_font() -> str needs { std.sys.Process, std.sys.Fs } {
 
 /// Hands an address to the desktop's browser, without waiting for it.
 priv fn open_url(url: str) needs { std.sys.Process, std.sys.Stdio } {
-    let cmd = std.sys.command("setsid")
-    for a in ["--fork", "xdg-open", url.clone()] { std.sys.arg(mut cmd, a) }
+    let windows: bool = std.os.target() is .Windows
+    let cmd = std.sys.command(if windows { "rundll32" } else { "setsid" })
+    let args: Vec<str> = if windows { ["url.dll,FileProtocolHandler", url.clone()] } else { ["--fork", "xdg-open", url.clone()] }
+    for a in args { std.sys.arg(mut cmd, a) }
     std.sys.timeout(mut cmd, 1_000_000_000)
     let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("pad: could not open $url: $kind"); return } }
+}
+
+/// Two sockets, the first of which wakes the window when something is sent to the second.
+///
+/// Windows has no such pair, and the toolkit cannot wait for a socket there. The window looks for news
+/// on a timer instead, and what is sent to these goes nowhere.
+priv fn wake_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { return std.sys.Unix.pair_nonblocking()? }
+    let rx = std.sys.Net.socket(.V4, .Stream)?
+    errdefer std.sys.Net.close_quiet(move rx)
+    std.sys.Net.set_nonblocking(rx, true)?
+    let tx = std.sys.Net.socket(.V4, .Stream)?
+    errdefer std.sys.Net.close_quiet(move tx)
+    std.sys.Net.set_nonblocking(tx, true)?
+    (rx, tx)
 }
 
 priv fn load_fonts(host: u64, files: (Option<str>, Option<str>, str)) needs { ui.WindowHost } {
@@ -54,7 +79,7 @@ priv fn run_window(mut a: App, news: std.sync.Channel<News>, jobs: std.sync.Chan
 {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    let files: (Option<str>, Option<str>, str) = (font_file("sans-serif:italic"), font_file("sans-serif:bold:italic"), math_font())
+    let files: (Option<str>, Option<str>, str) = (font_file("sans-serif:italic"), font_file("sans-serif:bold:italic"), own_font("pad-math.ttf"))
     let wake_fd: i32 = rx.borrow().raw_fd()
     let scale: f32 = 0.0
     let checked_ns: u64 = std.sys.Clock.now()
@@ -64,7 +89,7 @@ priv fn run_window(mut a: App, news: std.sync.Channel<News>, jobs: std.sync.Chan
             sh.window_with(ui.app.MAIN, "pad", window_spec(s))
             sh.on_change { i => Msg.Window(i) }
             sh.on_close(.Quit)
-            sh.fd(wake_fd, .Wake)
+            if std.os.target() is .Windows { sh.every("news", std.time.millis(50), .Wake) } else { sh.fd(wake_fd, .Wake) }
             if s.due() is .Some(at) { sh.at("due", at, .Wake) }
             // Keeps "5 minutes ago" true while nothing else happens.
             sh.every("clock", std.time.millis(20_000), .Wake)
@@ -118,7 +143,7 @@ priv fn run_window(mut a: App, news: std.sync.Channel<News>, jobs: std.sync.Chan
 }
 
 priv fn start(args: Cli) needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost } fails { Trouble } {
-    if std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .None && std.sys.Env.var_non_empty("DISPLAY") is .None {
+    if !(std.os.target() is .Windows) && std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .None && std.sys.Env.var_non_empty("DISPLAY") is .None {
         fail Trouble { message: "there is no desktop to open a window on" }
     }
     let dir: str = if args.data is .Some(d) { d.clone() } else { data_dir()? }
@@ -135,7 +160,7 @@ priv fn start(args: Cli) needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost } 
         let dark: bool = if args.theme is .Some(t) { t == "dark" } else if settings.theme.is_empty() { desk_dark } else { settings.theme == "dark" }
         let a = App { dir: dir.clone(), settings, look: Look.of(dark), desk_dark, held: args.theme is .Some(_) }
         for saved in load_notes(dir)? { a.notes.push(NoteSync { saved: saved.clone(), stale: false }) }
-        let (rx, tx) = std.sys.Unix.pair_nonblocking()?
+        let (rx, tx) = wake_pair()?
         defer std.sys.Net.close_quiet(move rx)
         defer std.sys.Net.close_quiet(move tx)
         let news = std.sync.Channel.unbounded<News>()
@@ -147,14 +172,15 @@ priv fn start(args: Cli) needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost } 
         let links = std.sync.Channel.unbounded<Link>()
         defer std.sync.Channel.release(move links)
         if a.settings.link is .Some(l) { let _ = links.send(l.clone()) }
+        let tools: Tools = find_tools()
         let stop = std.tasks.CancelSource.new()
         defer stop.close()
         let stopped: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
         scope {
             let calls = fork { run_calls(jobs, news, tx) }
             let live = fork { run_live(links, news, tx, stop.token()) }
-            let asks = fork { run_prompts(prompts, stopped, news, tx) }
-            provide { Ruler.Window(math_font()) } {
+            let asks = fork { run_prompts(prompts, tools, "$dir/run", stopped, news, tx) }
+            provide { Ruler.Window(own_font("pad-math.ttf"), own_font("faruma.ttf")) } {
                 a.show(.None)
                 run_window(mut a, news, jobs, prompts, links, stopped, rx)
             }

@@ -1,5 +1,13 @@
 @import "katex/dist/katex.min.css";
 
+/* Only for Dhivehi and the signs it shares with Arabic, so a page without them never loads it. */
+@font-face {
+  font-family: "Faruma";
+  src: url("/c-faruma.woff2") format("woff2");
+  font-display: swap;
+  unicode-range: U+060C, U+061B, U+061F, U+0780-07BF;
+}
+
 :root {
   --ground: #ffffff;
   --raised: #f2f4f4;
@@ -10,8 +18,8 @@
   --on-accent: #ffffff;
   --select: #cfe8e0;
   --error: #b3261e;
-  --text: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
-  --code: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --text: "Faruma", system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  --code: "Faruma", ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --edge: max(20px, env(safe-area-inset-left));
 }
 @media (prefers-color-scheme: dark) {

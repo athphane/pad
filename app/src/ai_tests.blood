@@ -1,0 +1,17 @@
+namespace desk
+
+test "claude's stream gives text, an end and an error" {
+    assert read_event("claude", r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a \"b\"\n"}}}"#) == .Text("a \"b\"\n")
+    assert read_event("claude", r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hm"}}}"#) == .Other
+    assert read_event("claude", r#"{"type":"assistant","message":{"content":[{"type":"text","text":"again"}]}}"#) == .Other
+    assert read_event("claude", r#"{"type":"result","is_error":false,"result":"x"}"#) == .Finished
+    assert read_event("claude", r#"{"type":"result","is_error":true,"result":"Not logged in"}"#) == .Failed("Not logged in")
+    assert read_event("claude", "garbage") == .Other
+}
+
+test "codex gives only its final answer" {
+    assert read_event("codex", r#"{"type":"item.completed","item":{"type":"agent_message","text":"I'll look","phase":"commentary"}}"#) == .Other
+    assert read_event("codex", r#"{"type":"item.completed","item":{"type":"agent_message","text":"Tea.","phase":"final_answer"}}"#) == .Text("Tea.")
+    assert read_event("codex", r#"{"type":"turn.completed","usage":{}}"#) == .Finished
+    assert read_event("codex", r#"{"type":"turn.failed","error":{"message":"limit"}}"#) == .Failed("limit")
+}

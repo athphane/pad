@@ -53,7 +53,18 @@ priv const MAX_WIDTHS: u64 = 50_000
 priv fn open_known() -> std.sync.Shared<std.sync.Mutex<Known>> { std.sync.Shared.new_mutex<Known>(Known {}) }
 
 /// The file of the font that `pattern` picks, from Fontconfig.
-pub fn font_file(pattern: str) -> Option<str> needs { std.sys.Process } {
+///
+/// Windows has no Fontconfig, so only the slanted interface fonts are named there. DirectWrite finds a
+/// font for other scripts by itself.
+pub fn font_file(pattern: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    if std.os.target() is .Windows {
+        let root: str = std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows"
+        return match pattern {
+            "sans-serif:italic" => .Some("$root\\Fonts\\segoeuii.ttf")
+            "sans-serif:bold:italic" => .Some("$root\\Fonts\\segoeuiz.ttf")
+            _ => .None
+        }
+    }
     let cmd = std.sys.command("fc-match")
     for a in ["-f", "%{file}", pattern.clone()] { std.sys.arg(mut cmd, a) }
     std.sys.timeout(mut cmd, 2_000_000_000)
@@ -69,13 +80,13 @@ priv fn load_math(path: str) -> Option<math.tex.MathFont> needs { std.sys.Fs } {
 }
 
 /// The system's emoji font, if it is one whose pictures can be read.
-priv fn load_emoji() -> Option<EmojiFont> needs { std.sys.Process, std.sys.Fs } {
+priv fn load_emoji() -> Option<EmojiFont> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let .Some(path) = font_file("emoji") else { return .None }
     let data: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
     read_emoji_font(move data)
 }
 
-pub layer Ruler.Window(math_font: str): Ruler needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+pub layer Ruler.Window(math_font: str, dhivehi_font: str): Ruler needs { ui.WindowHost, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let glyphs: Option<math.tex.MathFont> = load_math(math_font)
     let known: std.sync.Shared<std.sync.Mutex<Known>> = open_known()
 
@@ -118,13 +129,15 @@ pub layer Ruler.Window(math_font: str): Ruler needs { ui.WindowHost, std.sys.Pro
     }
 
     fn face_for(cp: u32) -> u8 {
-        let block: u32 = cp >> 7
+        // Dhivehi has a font of its own, and no other script is in block 0.
+        let dhivehi: bool = is_thaana(cp) && !dhivehi_font.is_empty()
+        let block: u32 = if dhivehi { 0 } else { cp >> 7 }
         // Before there is a window there is nothing to register a font with.
         let had: Option<u8> = std.sync.Shared.with_mutex(known, { k => if k.host == 0 { .Some(0) } else { k.faces.lookup(block) } })
         if had is .Some(f) { return f }
         let hex: str = ""
         for i in 0..6 { hex.push_byte(std.enc.hex_digit_lower((cp.to_u64() >> (20 - i * 4)) & 15) & 127) }
-        let path: Option<str> = font_file("sans-serif:charset=$hex")
+        let path: Option<str> = if dhivehi { .Some(dhivehi_font.clone()) } else { font_file("sans-serif:charset=$hex") }
         std.sync.Shared.with_mutex(known, { mut k =>
             let face: u8 = 0
             if path is .Some(p) && k.next < FACE_LAST && ui.WindowHost.font(k.host, k.next.to_u64(), p, 0) != 0 {

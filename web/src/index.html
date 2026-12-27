@@ -18,7 +18,7 @@
   <p id="status" role="status"></p>
   <nav aria-label="Pad">
     <button id="open-notes" title="Ctrl+K">Notes</button>
-    <button id="open-ask" title="Ctrl+J">Ask</button>
+    <button id="open-ask" title="Ctrl+J" hidden>Ask</button>
     <button id="open-new" title="Alt+N">New</button>
   </nav>
 </header>
@@ -41,7 +41,7 @@
     <label id="ask-label" for="ask-text">What should be written at the cursor?</label>
     <textarea id="ask-text" rows="3" placeholder="Plan the move, one section per week"></textarea>
     <div class="row">
-      <select id="ask-engine" aria-label="Written by"><option value="claude">Claude</option><option value="codex">Codex</option></select>
+      <select id="ask-engine" aria-label="Written by"></select>
       <button type="button" id="ask-cancel">Cancel</button>
       <button class="primary">Write</button>
     </div>
