@@ -42,7 +42,7 @@ test "a long row of emoji wraps" {
 
 test "a title is cut between emoji, not inside one" {
     provide { Ruler.Even } {
-        assert bits("a 🍫 b").len() == 3
+        assert lay_title("a 🍫 b", 10.0, 0, ui.Color.clear(), 0.0, 0.0).len() == 4
         assert title_width("🍫🍫", 10.0, 0) == 25.0
         assert title_fit("🍫🍫", 10.0, 0, 20.0) == "🍫".len()
         assert title_fit("🍫abcd", 10.0, 0, 23.0) == "🍫ab".len()

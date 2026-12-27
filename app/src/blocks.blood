@@ -145,7 +145,10 @@ priv fn measure_chars(source: str) -> Measured needs { Ruler } {
                 // An emoji is as wide as its picture, and what holds one together takes no room.
                 let picture: f32 = emoji_at(text, at, text.len()).wide * 16.0
                 let glue: bool = cp == 0x200D || cp == 0xFE0F || cp == 0x20E3
-                for face in FACES { m.chars.insert(cp * 32 + face.to_u32(), if glue { 0.0 } else if picture > 0.0 { picture } else { Ruler.width(text[at..end].clone(), 16.0, face) }) }
+                for style in FACES {
+                    let face: u8 = if is_foreign(cp) { Ruler.face_for(cp) } else { style }
+                    m.chars.insert(cp * 32 + style.to_u32(), if glue { 0.0 } else if picture > 0.0 { picture } else { Ruler.width(text[at..end].clone(), 16.0, face) })
+                }
             }
             at = end
         }
@@ -241,11 +244,7 @@ priv fn lay_diagram(source: str, width: f32, look: Look) -> Result<Lay, str> nee
         for t in lines {
             let w: f32 = title_width(t, size, face)
             let x: f32 = dx + match l.align { .Left => l.x * k, .Center => (l.x + l.w / 2.0) * k - w / 2.0, .Right => (l.x + l.w) * k - w }
-            for b in bits(t) {
-                let wide: f32 = if b.emoji.glyph != 0 { b.emoji.wide * size } else { Ruler.width(b.text, size, face) }
-                lay.marks.push(Piece { x, base: y + (line - asc - desc) / 2.0 + asc, w: wide, text: b.text.clone(), size, face, color: unpaint(l.color), from: 0, to: 0, emoji: b.emoji.glyph })
-                x += wide
-            }
+            for p in lay_title(t, size, face, unpaint(l.color), x, y + (line - asc - desc) / 2.0 + asc) { lay.marks.push(p.clone()) }
             y += line
         }
     }
@@ -258,7 +257,7 @@ priv fn wrap_label(text: str, f: mermaid.FontSpec, width: f32) -> Vec<str> needs
         let line: str = ""
         for word in part.split(" ") {
             let longer: str = if line.is_empty() { word.clone() } else { "$line $word" }
-            if !line.is_empty() && Ruler.width(longer, f.size_pt, diagram_face(f)) > width + 1.0 {
+            if !line.is_empty() && title_width(longer, f.size_pt, diagram_face(f)) > width + 1.0 {
                 out.push(line.clone())
                 line = word.clone()
             } else { line = longer }

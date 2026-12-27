@@ -1,0 +1,53 @@
+namespace desk
+
+/// The words of a line as they are seen, from left to right.
+priv fn seen(pieces: Vec<Piece>) -> str {
+    let out: str = ""
+    for p in pieces { out = "$out|${p.shown().trim()}" }
+    out
+}
+priv fn title(text: str) -> str needs { Ruler } { seen(lay_title(text, 10.0, 0, ui.Color.clear(), 0.0, 0.0)) }
+
+test "signs and numbers turn around, but digits stay in order" {
+    assert turned("(") == ")"
+    assert turned(").") == ".("
+    assert turned("12. ") == " .12"
+    assert turned("(12:30)") == "(12:30)"
+    assert turned("2026-12-27") == "2026-12-27"
+    assert turned("50%, ") == " ,50%"
+    assert turned("") == ""
+}
+
+test "a title in two scripts keeps each word readable" {
+    provide { Ruler.Even } {
+        assert title("Shopping ގަންނަ ތަކެތި list") == "|Shopping|ތަކެތި|ގަންނަ|list"
+        assert title("ދިވެހި and English") == "|and|English|ދިވެހި"
+        assert title("ކިރު، 12 (ބިސް)") == "|(|ބިސް|)|12|ކިރު،"
+        assert title("plain words") == "|plain words"
+    }
+}
+
+/// Face 20 for Dhivehi and 21 for every other script.
+priv layer Ruler.TwoFaces: Ruler {
+    fn attach(host: u64, scale: f32) { let _ = host; let _ = scale }
+    fn frame() {}
+    fn emoji(c: Cluster) -> Emoji { let _ = c; Emoji {} }
+    fn picture(glyph: u32, size: f32) -> Option<Picture> { let _ = glyph; let _ = size; .None }
+    fn width(text: str, size: f32, face: u8) -> f32 { let _ = face; text.len().to_f32() * size * 0.25 }
+    fn reach(size: f32, face: u8) -> (f32, f32) { let _ = face; (size, size * 0.3) }
+    fn face_for(cp: u32) -> u8 { if is_thaana(cp) { 20 } else { 21 } }
+    fn typeset(source: str, options: math.tex.LayoutOptions) -> Option<math.tex.MathBox> { let _ = source; let _ = options; .None }
+}
+
+test "commas and question marks take the font of the word before them" {
+    provide { Ruler.TwoFaces } {
+        for text in ["ރޯނު،", "އިރަކު؟", "؟އިރަކު", "**ބޮޑު**،"] {
+            let lay: Lay = lay_line(LineSpec { kind: .Text, text: text.clone(), open: false, width: 600.0 }, Look.of(false))
+            assert !lay.pieces.is_empty()
+            for p in lay.pieces { assert p.face == 20 }
+        }
+        let lay: Lay = lay_line(LineSpec { kind: .Text, text: "سلام، ok", open: false, width: 600.0 }, Look.of(false))
+        assert lay.pieces[0].face == 21
+        assert lay.pieces[1].face == 0
+    }
+}

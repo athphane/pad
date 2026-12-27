@@ -38,6 +38,10 @@ pub fn read_link(text: str) -> Option<Link> {
 }
 
 pub fn data_dir() -> str needs { std.sys.Env } fails { Trouble } {
+    if std.os.target() is .Windows {
+        let .Some(local) = std.sys.Env.var_non_empty("LOCALAPPDATA") else { fail Trouble { message: "LOCALAPPDATA is not set, so pass --data" } }
+        return "$local\\pad-app"
+    }
     if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(base) { return "$base/pad-app" }
     let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail Trouble { message: "HOME is not set, so pass --data" } }
     "$home/.local/share/pad-app"
@@ -49,6 +53,7 @@ pub fn open_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
         std.sys.Fs.create_dir_mode(dir, 0o700)?
     }
     std.sys.Fs.make_dir_all("$dir/notes")?
+    std.sys.Fs.make_dir_all("$dir/run")?
 }
 
 /// Every note on this device. One that cannot be read stops the app, so that nothing overwrites it.

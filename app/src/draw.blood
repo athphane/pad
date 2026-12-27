@@ -76,24 +76,22 @@ priv fn draw_header(a: App, mut v: ui.View<Msg>) needs { Ruler } {
     let note: ui.StyleId = v.style(ui.Style { color: .Some(l.quiet), font: ui.Font.sized(14.0, 0) })
     v.row("header", ui.Box { w: .Fill, h: .Fixed(HEADER), align: .Center, gap: 2.0, pad: ui.Insets { left: MARGIN - 10.0, right: MARGIN - 10.0 } }) { v =>
         let group: str = a.group_of(a.id)
-        let face: u8 = title_face(group)
-        let label: str = if group.is_empty() { "No group" } else { short(group, 15.0, face, 180.0) }
-        let look: ui.StyleId = v.style(ui.Style { font: ui.Font.sized(15.0, face), ..word_style(l, if group.is_empty() { l.quiet } else { l.ink }) })
-        let parts: Vec<Bit> = bits(label)
-        if parts.any({ b => b.emoji.glyph != 0 }) {
+        let label: str = if group.is_empty() { "No group" } else { short(group, 15.0, 0, 180.0) }
+        let look: ui.StyleId = v.style(word_style(l, if group.is_empty() { l.quiet } else { l.ink }))
+        if is_simple(lay_title(label, 15.0, 0, l.ink, 0.0, 0.0), 0) { v.button_styled("group", label, look, .Show(.Group)) } else {
             v.row("group", ui.Box { w: .Hug, h: .Hug, align: .Center, style: look }) { v =>
                 v.on_click(.Show(.Group))
-                put_bits(mut v, parts, 15.0, face, v.style(ui.Style { color: .Some(l.ink), font: ui.Font.sized(15.0, face) }))
+                put_title(mut v, "name", label, .Hug, 15.0, 0, l.ink)
             }
-        } else { v.button_styled("group", label, look, .Show(.Group)) }
+        }
         v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
         // What the group, the buttons and the space around them leave for a message.
-        let room: f32 = a.editor.width - MARGIN * 2.0 - title_width(label, 15.0, face) - 230.0
+        let room: f32 = a.editor.width - MARGIN * 2.0 - title_width(label, 15.0, 0) - 230.0
         if a.run != 0 {
             v.text("status", "Writing…", note)
             v.button_styled("stop", "Stop", act, .Stop)
         } else if a.notice is .Some(n) {
-            put_title(mut v, "status", n.text, .Hug, 14.0, title_face(n.text), quiet_for(mut v, l, n.text, 14.0))
+            put_title(mut v, "status", n.text, .Hug, 14.0, 0, l.quiet)
             if n.undo { v.button_styled("undo", "Undo", act, .Undo) }
         } else if a.settings.link is .None {
             if room > 260.0 { v.text("status", "Only on this device.", note) }
@@ -141,7 +139,7 @@ priv fn put_piece(mut v: ui.View<Msg>, p: Piece, x: f32, y: f32) needs { Ruler }
     if p.text.is_empty() || p.emoji != 0 { return }
     let (asc, desc) = Ruler.reach(p.size, p.face)
     // Text is clipped to its rectangle, so this one is as tall as the font says a line is.
-    let _ = v.paint_text(p.text, ui.PaintText { at: ui.Rect.new(x + p.x + p.nudge, y + p.base - asc, p.w + 24.0, asc + desc), color: p.color, font: ui.Font.sized(p.size, p.face) })
+    let _ = v.paint_text(p.shown(), ui.PaintText { at: ui.Rect.new(x + p.x, y + p.base - asc, p.w + 24.0, asc + desc), color: p.color, font: ui.Font.sized(p.size, p.face) })
 }
 
 /// Puts an emoji's picture in the middle of its room on the line.
@@ -244,9 +242,9 @@ priv fn draw_ink(a: App, seen: Vec<u64>, x: f32, mut v: ui.View<Msg>) {
     }
 }
 
-/// A title is drawn in one face, so take one that has its first foreign letter.
-priv fn title_face(title: str) -> u8 needs { Ruler } {
-    for c in title.chars() { if is_foreign(c) { return Ruler.face_for(c) } }
+/// The toolkit draws a text field in one face, so take one that has its first foreign letter.
+priv fn field_face(text: str) -> u8 needs { Ruler } {
+    for c in text.chars() { if is_foreign(c) { return Ruler.face_for(c) } }
     0
 }
 
@@ -257,34 +255,41 @@ priv fn short(title: str, size: f32, face: u8, room: f32) -> str needs { Ruler }
     "${title[..n].trim()}…"
 }
 
-/// A line of text that may hold emoji.
-priv fn put_title(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, size: f32, face: u8, style: ui.StyleId) needs { Ruler } {
-    let parts: Vec<Bit> = bits(text)
-    if !parts.any({ b => b.emoji.glyph != 0 }) { v.text_box(key, text, w, .Hug, style); return }
-    v.row(key, ui.Box { w, h: .Hug, align: .Center }) { v => put_bits(mut v, parts, size, face, style) }
-}
+/// Whether one text node can show a title: one font, no emoji, and all of it from left to right.
+priv fn is_simple(pieces: Vec<Piece>, face: u8) -> bool { !pieces.any({ p => p.emoji != 0 || p.rtl || p.face != face }) }
 
-priv fn put_bits(mut v: ui.View<Msg>, parts: Vec<Bit>, size: f32, face: u8, style: ui.StyleId) needs { Ruler } {
-    for i in 0..parts.len() {
-        if parts[i].emoji.glyph == 0 { v.text_box("part$i", parts[i].text, .Fixed(Ruler.width(parts[i].text, size, face) + 0.5), .Hug, style) }
-        else if Ruler.picture(parts[i].emoji.glyph, size) is .Some(q) { v.image("part$i", ui.Size { w: q.w, h: q.h }, q.id) }
+/// A line of text that may hold emoji and several scripts.
+priv fn put_title(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, size: f32, face: u8, color: ui.Color) needs { Ruler } {
+    let (asc, desc) = Ruler.reach(size, face)
+    let pieces: Vec<Piece> = lay_title(text, size, face, color, 0.0, asc)
+    if is_simple(pieces, face) { v.text_box(key, text, w, .Hug, v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })); return }
+    let wide: ui.Sizing = if w is .Hug { .Fixed(title_width(text, size, face)) } else { w }
+    v.row(key, ui.Box { w: wide, h: .Fixed(asc + desc) }) { v =>
+        for p in pieces { put_piece(mut v, p, 0.0, 0.0) }
+        // Pictures go last, from left to right.
+        let x: f32 = 0.0
+        let n: u64 = 0
+        for p in pieces {
+            if p.emoji == 0 { continue }
+            let .Some(q) = Ruler.picture(p.emoji, size) else { continue }
+            n += 1
+            v.spacer("gap$n", .Fixed(std.num.max(p.x - x, 0.0)), .Fixed(1.0))
+            v.col("emoji$n", ui.Box { w: .Fixed(q.w), h: .Hug, pad: ui.Insets { top: std.num.max(asc - q.up, 0.0) } }) { v => v.image("picture", ui.Size { w: q.w, h: q.h }, q.id) }
+            x = p.x + q.w
+        }
     }
-}
-
-/// The quiet style for a line that may hold a name in another script.
-priv fn quiet_for(mut v: ui.View<Msg>, l: Look, text: str, size: f32) -> ui.StyleId needs { Ruler } {
-    v.style(ui.Style { color: .Some(l.quiet), font: ui.Font.sized(size, title_face(text)) })
 }
 
 priv fn note_row(mut v: ui.View<Msg>, l: Look, w: f32, i: u64, f: Found, now_ms: i64, picked: bool, can_delete: bool) needs { Ruler } {
     let row = ui.Style { radius: 6.0, bg: if picked { .Some(l.raised) } else { .None }, hover_bg: .Some(l.raised), pressed_bg: .Some(l.line) }
-    let face: u8 = title_face(f.title)
     v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 10.0, right: 6.0 }, style: v.style(row) }) { v =>
         v.on_click(.Open(f.id.clone()))
-        let time: str = if f.group.is_empty() { ago(f.updated_ms, now_ms) } else { "${short(f.group, 13.0, title_face(f.group), 120.0)}, ${ago(f.updated_ms, now_ms)}" }
-        let room: f32 = w - title_width(time, 13.0, title_face(time)) - 34.0 - if can_delete { Ruler.width("Delete", 13.0, 0) + 32.0 } else { 0.0 }
-        put_title(mut v, "title", short(f.title, 16.0, face, room), .Fill, 16.0, face, v.style(ui.Style { color: .Some(l.ink), font: ui.Font.sized(16.0, face) }))
-        put_title(mut v, "when", time, .Hug, 13.0, title_face(time), quiet_for(mut v, l, time, 13.0))
+        let time: str = ago(f.updated_ms, now_ms)
+        let group: str = short(f.group, 13.0, 0, 120.0)
+        let room: f32 = w - title_width(time, 13.0, 0) - title_width(group, 13.0, 0) - 46.0 - if can_delete { Ruler.width("Delete", 13.0, 0) + 32.0 } else { 0.0 }
+        put_title(mut v, "title", short(f.title, 16.0, 0, room), .Fill, 16.0, 0, l.ink)
+        if !group.is_empty() { put_title(mut v, "group", group, .Hug, 13.0, 0, l.quiet) }
+        put_title(mut v, "when", time, .Hug, 13.0, 0, l.quiet)
         if can_delete { v.button_styled("delete", "Delete", v.style(ui.Style { font: ui.Font.sized(13.0, 0), ..word_style(l, l.quiet) }), .Delete(f.id.clone())) }
     }
 }
@@ -312,7 +317,6 @@ priv fn side_group(a: App, name: str, all: Vec<Found>, mut v: ui.View<Msg>) need
     let count: u64 = 0
     for f in all { if f.group == name { count += 1 } }
     let label: str = if name.is_empty() { "No group" } else { name.clone() }
-    let face: u8 = title_face(label)
     let key: str = "group $name"
     let over: bool = v.hover_within(ui.key("root").child("body").child("side").child(key))
     let act: ui.StyleId = v.style(ui.Style { font: ui.Font.sized(13.0, 0), ..word_style(l, l.quiet) })
@@ -324,8 +328,7 @@ priv fn side_group(a: App, name: str, all: Vec<Found>, mut v: ui.View<Msg>) need
             c.line(ui.canvas.Pt.new(p.0, p.1), ui.canvas.Pt.new(q.0, q.1), pen)
             c.line(ui.canvas.Pt.new(q.0, q.1), ui.canvas.Pt.new(r.0, r.1), pen)
         }
-        let bold: u8 = if face == 0 { ui.FACE_BOLD } else { face }
-        put_title(mut v, "name", short(label, 13.0, bold, a.side - if over { 140.0 } else { 80.0 }), .Fill, 13.0, bold, v.style(ui.Style { color: .Some(l.quiet), font: ui.Font.sized(13.0, bold) }))
+        put_title(mut v, "name", short(label, 13.0, ui.FACE_BOLD, a.side - if over { 140.0 } else { 80.0 }), .Fill, 13.0, ui.FACE_BOLD, l.quiet)
         if over {
             if !name.is_empty() { v.button_styled("edit", "Edit", act, .EditGroup(name.clone())) }
             v.button_styled("new", "New", act, if name.is_empty() { .New } else { .NewIn(name.clone()) })
@@ -343,8 +346,7 @@ priv fn side_note(a: App, f: Found, mut v: ui.View<Msg>) needs { Ruler } {
     let row = ui.Style { radius: 6.0, bg: if here { .Some(l.ground) } else { .None }, hover_bg: .Some(if here { l.ground } else { l.line }), pressed_bg: .Some(l.line) }
     v.col(f.id, ui.Box { w: .Fill, h: .Fixed(52.0), gap: 2.0, pad: ui.Insets.xy(10.0, 7.0), style: v.style(row) }) { v =>
         v.on_click(.Open(f.id.clone()))
-        let face: u8 = title_face(f.title)
-        put_title(mut v, "title", short(f.title, 15.0, face, a.side - 38.0), .Fill, 15.0, face, v.style(ui.Style { color: .Some(l.ink), font: ui.Font.sized(15.0, face) }))
+        put_title(mut v, "title", short(f.title, 15.0, 0, a.side - 38.0), .Fill, 15.0, 0, l.ink)
         v.text("when", ago(f.updated_ms, a.now_ms), v.style(ui.Style { color: .Some(l.quiet), font: ui.Font.sized(13.0, 0) }))
     }
     let id: str = f.id.clone()
@@ -363,9 +365,11 @@ priv fn draw_recent(a: App, mut v: ui.View<Msg>) needs { Ruler } {
 }
 
 /// The toolkit draws a field's hint in the colour of its text, so an empty field gets the quiet one.
-priv fn field_spec(mut v: ui.View<Msg>, l: Look, empty: bool) -> ui.FieldSpec {
-    let style = ui.Style { color: .Some(if empty { l.quiet } else { l.ink }), caret_ink: .Some(l.accent), pad: ui.Insets.xy(10.0, 7.0), font: ui.Font.sized(16.0, 0), radius: 6.0, bg: .Some(l.raised) }
-    ui.FieldSpec { h: .Fixed(38.0), font: .Some(ui.Font.sized(16.0, 0)), style: v.style(style) }
+priv fn field_spec(mut v: ui.View<Msg>, l: Look, text: str) -> ui.FieldSpec needs { Ruler } {
+    let empty: bool = text.is_empty()
+    let font: ui.Font = ui.Font.sized(16.0, field_face(text))
+    let style = ui.Style { color: .Some(if empty { l.quiet } else { l.ink }), caret_ink: .Some(l.accent), pad: ui.Insets.xy(10.0, 7.0), font, radius: 6.0, bg: .Some(l.raised) }
+    ui.FieldSpec { h: .Fixed(38.0), font: .Some(font), style: v.style(style) }
 }
 
 priv fn draw_panel(a: App, mut v: ui.View<Msg>) needs { Ruler } {
@@ -378,7 +382,7 @@ priv fn draw_panel(a: App, mut v: ui.View<Msg>) needs { Ruler } {
         v.col("card", ui.Box { w: .Fixed(w), h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(l.ground), radius: 12.0, border_w: 1.0, border: .Some(l.line), shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.18 }) }) { v =>
             match a.panel {
                 .Notes => {
-                    v.field("find", "Find a note", a.query, field_spec(mut v, l, a.query.is_empty()), { move q => Msg.Query(q) })
+                    v.field("find", "Find a note", a.query, field_spec(mut v, l, a.query), { move q => Msg.Query(q) })
                     v.on_key(.Down, ui.Mods {}, .Pick { down: true })
                     v.on_key(.Up, ui.Mods {}, .Pick { down: false })
                     v.on_key(.Enter, ui.Mods {}, .Go)
@@ -391,9 +395,9 @@ priv fn draw_panel(a: App, mut v: ui.View<Msg>) needs { Ruler } {
                     }
                 }
                 .Group => {
-                    let title: str = if a.slot_title(a.moving) is .Some(t) { "Move “${short(t, 14.0, title_face(t), w - 180.0)}” to a group" } else { "Which group is this page for?" }
-                    put_title(mut v, "label", title, .Fill, 14.0, title_face(title), quiet_for(mut v, l, title, 14.0))
-                    v.field("group", "Find a group, or name a new one", a.query, field_spec(mut v, l, a.query.is_empty()), { move q => Msg.Query(q) })
+                    let title: str = if a.slot_title(a.moving) is .Some(t) { "Move “${short(t, 14.0, 0, w - 180.0)}” to a group" } else { "Which group is this page for?" }
+                    put_title(mut v, "label", title, .Fill, 14.0, 0, l.quiet)
+                    v.field("group", "Find a group, or name a new one", a.query, field_spec(mut v, l, a.query), { move q => Msg.Query(q) })
                     v.on_key(.Down, ui.Mods {}, .Pick { down: true })
                     v.on_key(.Up, ui.Mods {}, .Pick { down: false })
                     v.on_key(.Enter, ui.Mods {}, .Go)
@@ -406,8 +410,7 @@ priv fn draw_panel(a: App, mut v: ui.View<Msg>) needs { Ruler } {
                                 let row = ui.Style { radius: 6.0, bg: if i == a.pick { .Some(l.raised) } else { .None }, hover_bg: .Some(l.raised), pressed_bg: .Some(l.line) }
                                 v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(row) }) { v =>
                                     v.on_click(.Into(some[i].name.clone()))
-                                    let face: u8 = title_face(some[i].label)
-                                    put_title(mut v, "name", short(some[i].label, 16.0, face, w - 120.0), .Fill, 16.0, face, v.style(ui.Style { color: .Some(l.ink), font: ui.Font.sized(16.0, face) }))
+                                    put_title(mut v, "name", short(some[i].label, 16.0, 0, w - 120.0), .Fill, 16.0, 0, l.ink)
                                     if some[i].count > 0 { v.text("count", if some[i].count == 1 { "1 note" } else { "${some[i].count} notes" }, v.style(ui.Style { color: .Some(l.quiet), font: ui.Font.sized(13.0, 0) })) }
                                 }
                             }
@@ -415,9 +418,9 @@ priv fn draw_panel(a: App, mut v: ui.View<Msg>) needs { Ruler } {
                     }
                 }
                 .Rename => {
-                    let title: str = "Rename “${short(a.renaming, 14.0, title_face(a.renaming), w - 140.0)}”"
-                    put_title(mut v, "label", title, .Fill, 14.0, title_face(title), quiet_for(mut v, l, title, 14.0))
-                    v.field("name", "Name of the group", a.name, field_spec(mut v, l, a.name.is_empty()), { move t => Msg.GroupName(t) })
+                    let title: str = "Rename “${short(a.renaming, 14.0, 0, w - 140.0)}”"
+                    put_title(mut v, "label", title, .Fill, 14.0, 0, l.quiet)
+                    v.field("name", "Name of the group", a.name, field_spec(mut v, l, a.name), { move t => Msg.GroupName(t) })
                     v.on_key(.Enter, ui.Mods {}, .Rename)
                     v.on_key(.Escape, ui.Mods {}, .Escape)
                     v.row("row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { v =>
@@ -428,7 +431,7 @@ priv fn draw_panel(a: App, mut v: ui.View<Msg>) needs { Ruler } {
                 }
                 .Ask => {
                     v.text("label", if a.editor.doc.sel.is_empty() { "What should be written at the cursor?" } else { "What should happen to the selected text?" }, quiet)
-                    v.field("ask", "Plan the move, one section per week", a.ask, field_spec(mut v, l, a.ask.is_empty()), { move t => Msg.AskText(t) })
+                    v.field("ask", "Plan the move, one section per week", a.ask, field_spec(mut v, l, a.ask), { move t => Msg.AskText(t) })
                     v.on_key(.Enter, ui.Mods {}, .Write)
                     v.on_key(.Escape, ui.Mods {}, .Escape)
                     v.row("row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { v =>
@@ -442,7 +445,7 @@ priv fn draw_panel(a: App, mut v: ui.View<Msg>) needs { Ruler } {
                 }
                 .Connect => {
                     v.text("label", "Paste the link that the server prints when it starts.", quiet)
-                    v.field("link", "http://localhost:4747/#…", a.link, field_spec(mut v, l, a.link.is_empty()), { move t => Msg.LinkText(t) })
+                    v.field("link", "http://localhost:4747/#…", a.link, field_spec(mut v, l, a.link), { move t => Msg.LinkText(t) })
                     v.on_key(.Enter, ui.Mods {}, .Connect)
                     v.on_key(.Escape, ui.Mods {}, .Escape)
                     v.row("row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { v =>

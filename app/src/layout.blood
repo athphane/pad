@@ -17,8 +17,6 @@ pub struct Piece {
     pub to: u64
     /// Reads from right to left, so its first byte is at its right edge.
     pub rtl: bool = false
-    /// How far to the right of `x` the text is drawn.
-    pub nudge: f32 = 0.0
     /// Drawn as this picture instead of as text.
     pub emoji: u32 = 0
 }
@@ -114,6 +112,10 @@ priv fn face_of(b: Base, style: u16) -> u8 {
 pub fn is_foreign(cp: u32) -> bool {
     (cp >= 0x530 && cp < 0x1E00) || (cp >= 0x2E80 && cp < 0xE000) || (cp >= 0xF900 && cp < 0xFE00) || (cp >= 0xFE70 && cp < 0xFFF0) || (cp >= 0x20000 && cp < 0x40000)
 }
+/// The script of Dhivehi.
+pub fn is_thaana(cp: u32) -> bool { cp >= 0x780 && cp < 0x7C0 }
+/// Arabic commas, question marks and the like, which Dhivehi uses too.
+priv fn is_shared(cp: u32) -> bool { cp == 0x60C || cp == 0x61B || cp == 0x61F || (cp >= 0x66A && cp < 0x66E) || cp == 0x6D4 }
 /// Scripts that wrap between any two characters.
 priv fn is_wide(cp: u32) -> bool { (cp >= 0x2E80 && cp < 0xA000) || (cp >= 0xAC00 && cp < 0xD7B0) || (cp >= 0xFF00 && cp < 0xFFF0) || (cp >= 0x20000 && cp < 0x40000) }
 
@@ -142,7 +144,8 @@ priv fn push_words(mut out: Vec<Atom>, line: str, from: u64, to: u64, base: Base
             }
             let f: bool = is_foreign(cp)
             if !first && (is_wide(cp) || f != (foreign is .Some(_))) { break }
-            if f { foreign = .Some(cp) }
+            // The letters choose the font for the signs next to them.
+            if f && (foreign is .None || is_shared(foreign ?? 0) || is_thaana(cp)) { foreign = .Some(cp) }
             first = false
             i = end
             if is_wide(cp) { ended = true; break }
@@ -156,7 +159,9 @@ priv fn push_words(mut out: Vec<Atom>, line: str, from: u64, to: u64, base: Base
             continue
         }
         let text: str = if tab { "" } else { line[at..i].clone() }
-        let own: u8 = if foreign is .Some(cp) { Ruler.face_for(cp) } else { face }
+        let own: u8 = if foreign is .Some(cp) {
+            if is_shared(cp) && out.len() > 0 && way(out[out.len() - 1].text) == 2 { out[out.len() - 1].face } else { Ruler.face_for(cp) }
+        } else { face }
         let brk: bool = out.len() == 0 || ends_open(out[out.len() - 1])
         out.push(Atom { w: if tab { size * 2.0 } else { Ruler.width(text, size, own) }, text, from: at, to: i, size, face: own, color, style, link, brk })
         at = i
@@ -294,6 +299,80 @@ priv fn arrange(atoms: Vec<Atom>, i: u64, j: u64, f: Frame, left: bool) -> Vec<(
     out
 }
 
+/// How signs and numbers look among text that reads from right to left. The toolkit draws them from
+/// the left, so this turns their order and their brackets around, but not the digits of a number.
+pub fn turned(text: str) -> str {
+    let b: [u8] = text
+    let out: str = ""
+    let end: u64 = b.len()
+    while end > 0 {
+        let from: u64 = end - 1
+        while from > 0 && !text.is_char_boundary(from) { from -= 1 }
+        if is_digit(b[from]) || (b[from] == '%' && from > 0 && is_digit(b[from - 1])) {
+            while from > 0 && (is_digit(b[from - 1]) || (from > 1 && in_number(b[from - 1]) && is_digit(b[from - 2]))) { from -= 1 }
+            if from > 0 && b[from - 1] == '$' { from -= 1 }
+            out = "$out${text[from..end]}"
+        } else {
+            let one: str = text[from..end].clone()
+            out = "$out${match one { "(" => ")", ")" => "(", "[" => "]", "]" => "[", "{" => "}", "}" => "{", "<" => ">", ">" => "<", "«" => "»", "»" => "«", _ => one }}"
+        }
+        end = from
+    }
+    out
+}
+
+/// Signs that join two digits to one number, date or time.
+priv fn in_number(b: u8) -> bool { b == '.' || b == ',' || b == ':' || b == '/' || b == '-' || b == '+' }
+
+/// What to draw for a piece of text.
+pub fn Piece.shown(p: Piece) -> str { if p.rtl && way(p.text) == 0 { turned(p.text) } else { p.text.clone() } }
+
+// Titles and labels
+
+/// The words of a title, each in a font that has them.
+priv fn title_atoms(text: str, size: f32, face: u8, color: ui.Color) -> Vec<Atom> needs { Ruler } {
+    let out: Vec<Atom> = []
+    if text.is_empty() { return out }
+    let b: [u8] = text
+    if !b.any({ c => c >= 128 }) {
+        out.push(Atom { text: text.clone(), from: 0, to: text.len(), size, face, color, style: 0, w: Ruler.width(text, size, face) })
+        return out
+    }
+    let base = Base { size, bold: face == ui.FACE_BOLD, mono: face == ui.FACE_MONO, color }
+    push_words(mut out, text, 0, text.len(), base, if face == FACE_ITALIC { ITALIC } else { 0 }, 0, color)
+    out
+}
+
+/// How wide a title is.
+pub fn title_width(text: str, size: f32, face: u8) -> f32 needs { Ruler } {
+    let w: f32 = 0.0
+    for a in title_atoms(text, size, face, ui.Color.clear()) { w += a.w }
+    w
+}
+
+/// How many bytes of a title fit in `room`.
+pub fn title_fit(text: str, size: f32, face: u8, room: f32) -> u64 needs { Ruler } {
+    let left: f32 = room
+    for a in title_atoms(text, size, face, ui.Color.clear()) {
+        if a.w > left { return if a.emoji != 0 { a.from } else { a.from + fit(a.text, a.size, a.face, left) } }
+        left -= a.w
+    }
+    text.len()
+}
+
+/// A title on one line that starts at `x`, with its words in the order they are seen from the left.
+pub fn lay_title(text: str, size: f32, face: u8, color: ui.Color, x: f32, base: f32) -> Vec<Piece> needs { Ruler } {
+    let atoms: Vec<Atom> = title_atoms(text, size, face, color)
+    let places: Vec<(f32, bool)> = arrange(atoms, 0, atoms.len(), Frame { w: 0.0, from: 0, to: text.len() }, reads_left(atoms))
+    let out: Vec<Piece> = []
+    for i in 0..atoms.len() {
+        let a: Atom = atoms[i].clone()
+        out.push(Piece { x: x + places[i].0, base, w: a.w, text: a.text, size: a.size, face: a.face, color: a.color, from: a.from, to: a.to, rtl: places[i].1, emoji: a.emoji })
+    }
+    out.sort_by { a, b => if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal } }
+    out
+}
+
 /// Places atoms in rows inside `f`. Returns where the next thing below goes.
 priv fn flow(mut lay: Lay, move given: Vec<Atom>, f: Frame, base: Base, look: Look) -> f32 needs { Ruler } {
     let atoms: Vec<Atom> = move given
@@ -348,9 +427,7 @@ priv fn flow(mut lay: Lay, move given: Vec<Atom>, f: Frame, base: Base, look: Lo
                 lay.pieces.push(Piece { x: px, base: baseline, w: a.w, text: "", size: a.size, face: a.face, color: a.color, from: a.from, to: a.to })
                 place_math(mut lay, m, px, baseline, a.color)
             } else {
-                // A sign or number is drawn from the left, so its space would end up on the wrong side.
-                let nudge: f32 = if rtl && way(a.text) == 0 { a.w - ink_width(a) } else { 0.0 }
-                lay.pieces.push(Piece { x: px, nudge, base: baseline, w: a.w, text: a.text, size: a.size, face: a.face, color: a.color, from: a.from, to: a.to, rtl, emoji: a.emoji })
+                lay.pieces.push(Piece { x: px, base: baseline, w: a.w, text: a.text, size: a.size, face: a.face, color: a.color, from: a.from, to: a.to, rtl, emoji: a.emoji })
             }
         }
         let end: u64 = if last { f.to } else { atoms[j].from }

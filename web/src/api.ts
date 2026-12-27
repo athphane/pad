@@ -1,7 +1,8 @@
 import type { PushResult, Remote, Server } from "./sync.ts"
 
 export type Head = { id: string; version: number; title: string; updated_ms: number }
-export type Engine = "claude" | "codex"
+/** An API the server has a key for. */
+export type Engine = "claude" | "openai"
 
 /** The session is missing or over. `main.ts` asks for the token when it sees this. */
 export class SignedOut extends Error {}
@@ -62,30 +63,38 @@ export async function login(token: string) {
   if (!r.ok) await refuse(r)
 }
 
+/** The engines that can be asked. None if the server has no API key, or is too old to say. */
+export async function engines(): Promise<Engine[]> {
+  const r = await call("GET", "/api/engines")
+  return r.ok ? r.json() : []
+}
+
 /** Runs a prompt and passes on the text as it is written. */
 export async function ask(engine: Engine, prompt: string, onText: (text: string) => void, signal: AbortSignal) {
   const r = await call("POST", "/api/ask", { engine, prompt }, signal)
   if (!r.ok || !r.body) return refuse(r)
   let rest = ""
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader()
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) throw new Refused("The answer stopped early.")
-    const frames = (rest + value).split("\n\n")
-    rest = frames.pop()!
-    for (const frame of frames) {
-      const field = (name: string) =>
-        frame.split("\n").filter(l => l.startsWith(`${name}:`)).map(l => l.slice(name.length + 1).replace(/^ /, "")).join("\n")
-      const data = field("data")
-      if (!data) continue
-      const { text } = JSON.parse(data) as { text: string }
-      const event = field("event")
-      if (event === "text") onText(text)
-      if (event === "error") throw new Refused(text)
-      if (event === "done") {
-        await reader.cancel()
-        return
+  // The server leaves it to the reader to hang up.
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) throw new Refused("The answer stopped early.")
+      const frames = (rest + value).split("\n\n")
+      rest = frames.pop()!
+      for (const frame of frames) {
+        const field = (name: string) =>
+          frame.split("\n").filter(l => l.startsWith(`${name}:`)).map(l => l.slice(name.length + 1).replace(/^ /, "")).join("\n")
+        const data = field("data")
+        if (!data) continue
+        const { text } = JSON.parse(data) as { text: string }
+        const event = field("event")
+        if (event === "text") onText(text)
+        if (event === "error") throw new Refused(text)
+        if (event === "done") return
       }
     }
+  } finally {
+    void reader.cancel().catch(() => {})
   }
 }

@@ -10,6 +10,7 @@ priv const EVENTS: u32 = 6
 priv const ASK: u32 = 7
 priv const LOGIN: u32 = 8
 priv const MCP: u32 = 9
+priv const ENGINES: u32 = 10
 
 /// The largest request body, and so the largest note (4 MiB).
 pub const MAX_BODY: u64 = 4_194_304
@@ -136,13 +137,10 @@ priv fn set_deleted(id: str, deleted: bool) -> http.Response needs { Notes, http
     }
 }
 
-priv fn ask(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { Ai } {
+priv fn ask(meta: http.RequestMeta, req: http.Request, engines: Vec<str>) -> http.Outcome needs { Ai } {
     let body: AskBody = req.json<AskBody>() catch { http.Answered { .. } => return .Reply(http.Response.error_json(400, "bad_request", "Expected engine and prompt.")) }
-    let engine: Engine = match body.engine {
-        "claude" => .Claude
-        "codex" => .Codex
-        _ => return .Reply(http.Response.error_json(400, "bad_engine", "The engine is claude or codex."))
-    }
+    if !engines.contains(body.engine) { return .Reply(http.Response.error_json(400, "no_key", "The server has no API key for that.")) }
+    let engine: Engine = if body.engine == "claude" { .Claude } else { .OpenAi }
     if !Ai.submit(AiJob { conn: meta.conn_id, engine, prompt: body.prompt }) {
         return .Reply(http.Response.error_json(503, "busy", "Too many prompts are waiting."))
     }
@@ -160,7 +158,7 @@ priv fn mcp_reply(req: http.Request) -> http.Response needs { Notes, http.SseHub
     }
 }
 
-pub layer Exchange.Pad(token: str, assets: Vec<Asset>): http.Exchange
+pub layer Exchange.Pad(token: str, assets: Vec<Asset>, engines: Vec<str>): http.Exchange
     needs { Notes, Ai, http.SseHub, std.sys.Random }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -170,6 +168,7 @@ pub layer Exchange.Pad(token: str, assets: Vec<Asset>): http.Exchange
         b.add(.Delete, "/api/notes/{id}", DELETE)?
         b.add(.Post, "/api/notes/{id}/restore", RESTORE)?
         b.add(.Get, "/api/events", EVENTS)?
+        b.add(.Get, "/api/engines", ENGINES)?
         b.add(.Post, "/api/ask", ASK)?
         b.add(.Post, "/api/login", LOGIN)?
         b.add(.Post, "/mcp", MCP)?
@@ -194,7 +193,8 @@ pub layer Exchange.Pad(token: str, assets: Vec<Asset>): http.Exchange
                 let _ = http.SseHub.subscribe(meta.conn_id, NOTES_TOPIC)
                 .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } }
             }
-            ASK => ask(meta, req)
+            ENGINES => .Reply(http.Response.json(200, engines))
+            ASK => ask(meta, req, engines)
             MCP => .Reply(mcp_reply(req))
             _ => .Reply(http.Response.status(404))
         }

@@ -1,17 +1,27 @@
 namespace pad
 
 test "claude's stream gives text, an end and an error" {
-    assert read_event(.Claude, r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a \"b\"\n"}}}"#) == .Text("a \"b\"\n")
-    assert read_event(.Claude, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hm"}}}"#) == .Other
-    assert read_event(.Claude, r#"{"type":"assistant","message":{"content":[{"type":"text","text":"again"}]}}"#) == .Other
-    assert read_event(.Claude, r#"{"type":"result","is_error":false,"result":"x"}"#) == .Finished
-    assert read_event(.Claude, r#"{"type":"result","is_error":true,"result":"Not logged in"}"#) == .Failed("Not logged in")
+    assert read_event(.Claude, r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"a \"b\"\n"}}"#) == .Text("a \"b\"\n")
+    assert read_event(.Claude, r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}"#) == .Other
+    assert read_event(.Claude, r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}"#) == .Other
+    assert read_event(.Claude, r#"{"type":"message_stop"}"#) == .Finished
+    assert read_event(.Claude, r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#) == .Failed(DECLINED)
+    assert read_event(.Claude, r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#) == .Failed(CUT_OFF)
+    assert read_event(.Claude, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#) == .Failed("Overloaded")
     assert read_event(.Claude, "garbage") == .Other
 }
 
-test "codex gives only its final answer" {
-    assert read_event(.Codex, r#"{"type":"item.completed","item":{"type":"agent_message","text":"I'll look","phase":"commentary"}}"#) == .Other
-    assert read_event(.Codex, r#"{"type":"item.completed","item":{"type":"agent_message","text":"Tea.","phase":"final_answer"}}"#) == .Text("Tea.")
-    assert read_event(.Codex, r#"{"type":"turn.completed","usage":{}}"#) == .Finished
-    assert read_event(.Codex, r#"{"type":"turn.failed","error":{"message":"limit"}}"#) == .Failed("limit")
+test "openai's stream gives text, an end and an error" {
+    assert read_event(.OpenAi, r#"{"type":"response.output_text.delta","item_id":"m","delta":"Tea."}"#) == .Text("Tea.")
+    assert read_event(.OpenAi, r#"{"type":"response.output_text.done","text":"Tea."}"#) == .Other
+    assert read_event(.OpenAi, r#"{"type":"response.completed","response":{"id":"r"}}"#) == .Finished
+    assert read_event(.OpenAi, r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#) == .Failed(CUT_OFF)
+    assert read_event(.OpenAi, r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"limit"}}}"#) == .Failed("limit")
+    assert read_event(.OpenAi, r#"{"type":"error","code":"x","message":"wrong"}"#) == .Failed("wrong")
+}
+
+test "only engines with a key are offered" {
+    let a = Apis { claude: Api {}, openai: Api { key: "k" } }
+    assert a.names() == ["openai"]
+    assert Apis { claude: Api {}, openai: Api {} }.names().is_empty()
 }

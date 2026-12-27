@@ -32,9 +32,6 @@ pub struct Picture {
     pub scale: f32
 }
 
-/// A stretch of a title: plain text, or one emoji.
-pub struct Bit { pub text: str, pub emoji: Emoji = Emoji {} }
-
 priv const COLOUR: u32 = 0xFE0F
 priv const PLAIN: u32 = 0xFE0E
 priv const JOINER: u32 = 0x200D
@@ -124,44 +121,6 @@ pub fn emoji_at(text: str, at: u64, to: u64) -> Emoji needs { Ruler } {
     // What joined it to a part the font lacks would show as a box.
     let (join, behind) = char_at(text, e.to, to)
     if e.glyph != 0 && join == JOINER { Emoji { to: behind, ..e } } else { e }
-}
-
-/// Splits a title at its emoji.
-pub fn bits(text: str) -> Vec<Bit> needs { Ruler } {
-    let out: Vec<Bit> = []
-    let from: u64 = 0
-    let at: u64 = 0
-    while at < text.len() {
-        let (_, end) = char_at(text, at, text.len())
-        let e: Emoji = emoji_at(text, at, text.len())
-        if e.glyph == 0 { at = end; continue }
-        if at > from { out.push(Bit { text: text[from..at].clone() }) }
-        out.push(Bit { text: text[at..e.to].clone(), emoji: e })
-        at = e.to
-        from = at
-    }
-    if text.len() > from { out.push(Bit { text: text[from..].clone() }) }
-    out
-}
-
-/// How wide a title with emoji is.
-pub fn title_width(text: str, size: f32, face: u8) -> f32 needs { Ruler } {
-    let w: f32 = 0.0
-    for b in bits(text) { w += if b.emoji.glyph != 0 { b.emoji.wide * size } else { Ruler.width(b.text, size, face) } }
-    w
-}
-
-/// How many bytes of a title fit in `room`.
-pub fn title_fit(text: str, size: f32, face: u8, room: f32) -> u64 needs { Ruler } {
-    let left: f32 = room
-    let at: u64 = 0
-    for b in bits(text) {
-        let w: f32 = if b.emoji.glyph != 0 { b.emoji.wide * size } else { Ruler.width(b.text, size, face) }
-        if w > left { return if b.emoji.glyph != 0 { at } else { at + fit(b.text, size, face, left) } }
-        left -= w
-        at += b.text.len()
-    }
-    at
 }
 
 // The font

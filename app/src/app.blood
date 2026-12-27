@@ -458,15 +458,10 @@ pub fn App.hear(mut a: App, move news: News) needs { Ruler, std.sys.Fs, std.sys.
                 a.redo_layout(a.editor.doc.target is .Some(t) && a.editor.doc.sel == t)
             }
         }
-        .Answered { run, why } => {
+        .Answered { run, problem } => {
             if run != a.run || run == 0 { return }
             a.finish_answer()
-            match why {
-                .Some(.Said(text)) => { a.tell(text, false) }
-                .Some(.Offline) => { a.tell("The server cannot be reached.", false) }
-                .Some(.Token) => { a.why = .Some(.Token) }
-                .None => { a.ask = "" }
-            }
+            if problem.is_empty() { a.ask = "" } else { a.tell(problem, false) }
         }
     }
 }
@@ -501,10 +496,9 @@ pub fn prompt_for(d: Doc, request: str) -> str {
 priv fn App.write(mut a: App) needs { Ruler } {
     let request: str = a.ask.trim()
     if request.is_empty() || a.run != 0 { return }
-    let .Some(link) = a.settings.link else { a.panel = .Connect; return }
     a.runs += 1
     a.run = a.runs
-    a.out.prompts.push(Prompt { link: link.clone(), engine: a.settings.engine.clone(), text: prompt_for(a.editor.doc, request), run: a.run })
+    a.out.prompts.push(Prompt { engine: a.settings.engine.clone(), text: prompt_for(a.editor.doc, request), run: a.run })
     a.editor.doc.target = .Some(a.editor.doc.sel)
     a.panel = .Closed
     a.redo_layout(true)

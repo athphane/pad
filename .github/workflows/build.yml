@@ -1,0 +1,216 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  WGPU_VERSION: v29.0.1.1
+  WGPU_SHA256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+
+jobs:
+  linux:
+    name: Linux app and server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install Clang and the desktop libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 fontconfig \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev
+
+      - name: Install Blood
+        run: |
+          version="$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install wgpu-native
+        run: |
+          prefix="$HOME/.local/wgpu-native"
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu.zip"
+          echo "$WGPU_SHA256  $RUNNER_TEMP/wgpu.zip" | sha256sum -c
+          mkdir -p "$prefix/bin"
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$prefix"
+          # The packed app finds the library beside itself, and the tests find it where it is here.
+          cat > "$prefix/bin/clang" <<'WRAPPER'
+          #!/bin/sh
+          prefix="$HOME/.local/wgpu-native"
+          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$prefix/lib" "$@"
+          WRAPPER
+          chmod +x "$prefix/bin/clang"
+
+      - name: Fetch packages
+        run: |
+          blood pkg fetch
+          (cd app && blood pkg fetch)
+
+      - name: Server
+        env:
+          BLOOD_CC: clang-19
+        run: |
+          blood test
+          blood check
+          blood lint
+          mkdir -p bin
+          blood build pad.main -o bin/pad-server
+
+      - name: App
+        working-directory: app
+        run: |
+          export BLOOD_CC="$HOME/.local/wgpu-native/bin/clang"
+          blood test
+          blood check
+          blood lint
+          blood build desk.main -o ../bin/pad
+
+      - name: Web client
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun test
+          bunx tsc --noEmit
+          bun run build
+
+      - name: Pack
+        run: |
+          out=pad-linux-x86_64
+          mkdir -p "$out/web"
+          cp bin/pad bin/pad-server "$HOME/.local/wgpu-native/lib/libwgpu_native.so" app/fonts/*.ttf app/fonts/OFL.txt "$out/"
+          cp -r web/dist "$out/web/dist"
+          "$out/pad" --help
+          "$out/pad-server" --help
+          tar czf "$out.tar.gz" "$out"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pad-linux-x86_64
+          path: pad-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows app
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Blood checks its packages by hash, so git must not change their line endings.
+      - name: Keep line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.longpaths true
+      - uses: actions/checkout@v7
+
+      - name: Install Blood
+        run: |
+          $version = [regex]::Match((Get-Content -Raw package.blood), 'toolchain: "(.*?)"').Groups[1].Value
+          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile $script
+          & $script -Version $version -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+          # The runner comes with Clang and lld-link here.
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Build
+        working-directory: app
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          blood pkg fetch
+          New-Item -ItemType Directory -Force ..\pad-windows-x86_64 | Out-Null
+          blood build desk.main -o ..\pad-windows-x86_64\pad.exe
+
+      - name: Pack
+        run: |
+          Copy-Item app\fonts\*.ttf, app\fonts\OFL.txt pad-windows-x86_64
+          Compress-Archive pad-windows-x86_64 pad-windows-x86_64.zip
+
+      # It quits by itself within seconds if it cannot open a window.
+      - name: Open the app
+        run: |
+          $app = Start-Process pad-windows-x86_64\pad.exe -ArgumentList '--data', "$env:RUNNER_TEMP\pad-data" -PassThru
+          $null = $app.Handle
+          if ($app.WaitForExit(15000)) { throw "pad.exe quit with code $($app.ExitCode)" }
+          $app.Refresh()
+          if ($app.MainWindowHandle -eq 0) { throw 'pad.exe runs but shows no window' }
+          Stop-Process $app
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pad-windows-x86_64
+          path: pad-windows-x86_64.zip
+          if-no-files-found: error
+
+  docker:
+    name: Server image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, docker]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes pad-linux-x86_64.tar.gz pad-windows-x86_64.zip
