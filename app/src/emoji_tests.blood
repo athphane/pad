@@ -1,0 +1,55 @@
+namespace desk
+
+/// How many bytes the longest emoji at the start of `text` takes.
+priv fn longest(text: str) -> u64 {
+    let c: Cluster = cluster(text, 0, text.len())
+    if c.ends.is_empty() { 0 } else { c.ends[c.ends.len() - 1].1 }
+}
+
+test "whole emoji are found, and plain signs are left alone" {
+    for one in ["🍫", "❤️", "👍🏽", "👩🏽‍💻", "👨‍👩‍👧‍👦", "🇲🇻", "3️⃣", "#⃣", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "☝🏽", "🏳️‍🌈", "⭐"] {
+        assert longest(one) == one.len()
+        assert longest("$one.$one") == one.len()
+    }
+    for none in ["a", "3", "#", "© 2026", "→", "✓", "❤︎", "…", "ދިވެހި", "漢", ""] { assert longest(none) == 0 }
+}
+
+test "an emoji is one step on the line and its bytes stay whole" {
+    provide { Ruler.Even } {
+        let text: str = "ads. 🍫 a👩🏽‍💻b"
+        let lay: Lay = lay_line(LineSpec { kind: .Text, text: text.clone(), open: true, width: 600.0 }, Look.of(false))
+        let at: u64 = 0
+        let count: u64 = 0
+        for p in lay.pieces {
+            assert p.from == at
+            at = p.to
+            if p.emoji != 0 { count += 1; assert p.w == BODY * 1.25 } else { assert p.text == text[p.from..p.to] }
+        }
+        assert at == text.len()
+        assert count == 2
+    }
+}
+
+test "a long row of emoji wraps" {
+    provide { Ruler.Even } {
+        let text: str = "🍫".repeat(40)
+        let lay: Lay = lay_line(LineSpec { kind: .Text, text, open: false, width: 200.0 }, Look.of(false))
+        assert lay.pieces.len() == 40
+        assert lay.rows.len() >= 4
+        for p in lay.pieces { assert p.x + p.w <= 200.5 }
+    }
+}
+
+test "a title is cut between emoji, not inside one" {
+    provide { Ruler.Even } {
+        assert bits("a 🍫 b").len() == 3
+        assert title_width("🍫🍫", 10.0, 0) == 25.0
+        assert title_fit("🍫🍫", 10.0, 0, 20.0) == "🍫".len()
+        assert title_fit("🍫abcd", 10.0, 0, 23.0) == "🍫ab".len()
+    }
+}
+
+test "a file that is no emoji font is refused" {
+    assert read_emoji_font([]) is .None
+    assert read_emoji_font(Vec.filled(4000, 255)) is .None
+}

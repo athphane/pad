@@ -1,0 +1,117 @@
+namespace desk
+
+priv fn edited(text: str, caret: u64, focused: bool) -> Editor needs { Ruler } {
+    let e = Editor { width: 400.0, height: 300.0, focused }
+    e.open(text)
+    e.doc.sel = Sel.at(caret)
+    e.refresh(Look.of(false), true)
+    e
+}
+
+/// The text of a placed line as drawn.
+priv fn drawn(e: Editor, i: u64) -> str {
+    let out: str = ""
+    for p in e.lays[e.placed[i].lay].pieces { out.push(p.text) }
+    out
+}
+
+test "marks show only on the caret's line" {
+    provide { Ruler.Even } {
+        let e: Editor = edited("# Title\nsome **bold** text", 0, true)
+        assert drawn(e, 0) == "# Title" && drawn(e, 1) == "some bold text"
+        e.doc.sel = Sel.at(12)
+        e.refresh(Look.of(false), true)
+        assert drawn(e, 0) == "Title" && drawn(e, 1) == "some **bold** text"
+    }
+}
+
+test "clicking where a byte is drawn puts the caret there" {
+    provide { Ruler.Even } {
+        let text: str = "# Heading\n\nA long line of words that has to wrap because the page is narrow, with `code` too.\n- [ ] task\n  - nested item é日本\n> quote\nދިވެހި ބަސް ކިޔާ\n```js\nlet x = 1\n```\n1. one"
+        for at in 0..text.len() + 1 {
+            if ui.doc.boundary(text, at, .Before) != at { continue }
+            let e: Editor = edited(text, at, true)
+            let c: ui.Rect = e.caret
+            let hit: u64 = e.byte_at(c.x + 0.1, c.y + c.h / 2.0)
+            assert hit == at
+        }
+    }
+}
+
+test "arrow keys walk through the whole page and back" {
+    provide { Ruler.Even } {
+        let text: str = "one two three four five six seven eight nine ten eleven twelve\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```mermaid\ngraph TD\nA-->B\n```\nend"
+        let e: Editor = edited(text, 0, true)
+        let look: Look = Look.of(false)
+        let seen: u64 = 0
+        for _ in 0..40 {
+            let _ = e.key(.Down, ui.Mods {}, 0)
+            e.refresh(look, true)
+            assert e.doc.sel.caret >= seen
+            seen = e.doc.sel.caret
+        }
+        assert seen == text.len()
+        for _ in 0..40 { let _ = e.key(.Up, ui.Mods {}, 0); e.refresh(look, true) }
+        assert e.doc.sel.caret == 0
+        for _ in 0..text.len() { let _ = e.key(.Right, ui.Mods {}, 0); e.refresh(look, true) }
+        assert e.doc.sel.caret == text.len()
+    }
+}
+
+test "blocks are drawn when the caret is elsewhere, and mistakes are explained" {
+    provide { Ruler.Even } {
+        let e: Editor = edited("x\n```mermaid\ngraph TD\nA[Start]-->B{Choice}\n```\n$$$$\n\\frac{a}{b}\n$$$$\n| h | i |\n|---|--:|\n| 1 | 2 |", 0, true)
+        assert e.placed.len() == 4 && e.placed[1].whole && e.placed[2].whole
+        assert e.lays[e.placed[1].lay].inks.len() > 0
+        assert e.lays[e.placed[2].lay].marks.len() >= 2
+        assert drawn(e, 3) == "hi12"
+        let bad: Editor = edited("x\n$$$$\n\\frac{\n$$$$", 0, true)
+        assert bad.notes.len() == 1
+    }
+}
+
+test "ticking a box by its place on the page" {
+    provide { Ruler.Even } {
+        let e: Editor = edited("top\n- [ ] do it\nsee https://example.com/a", 0, true)
+        let lay: view Lay = e.lays[e.placed[1].lay]
+        let h: ui.Rect = lay.hits[0].at
+        let y: f32 = e.placed[1].y
+        assert e.target_at(h.x + 5.0, y + h.y + 5.0) is .Tick(4)
+        assert e.target_at(60.0, e.placed[2].y + 14.0) is .Open(_)
+    }
+}
+
+test "odd text at any caret and width never traps" {
+    provide { Ruler.Even } {
+        let text: str = "\t- **\n>> `x\n- [x]\n|a|\n|-|\n\n$$$$\n$$$$\n```\n\n# \n1.\n####### no\n---\n日本語テキスト $$x$$ [a](http://b.c)\n~~~"
+        let look: Look = Look.of(true)
+        for w in [60.0f32, 130.0, 900.0] {
+            for at in 0..text.len() + 1 {
+                if !text.is_char_boundary(at) { continue }
+                let e = Editor { width: w, height: 200.0, focused: true }
+                e.open(text)
+                e.doc.sel = Sel { anchor: 0, caret: at }
+                e.refresh(look, true)
+                let _ = e.key(.Down, ui.Mods { shift: true }, 0)
+                e.refresh(look, true)
+                let _ = e.key(.End, ui.Mods {}, 0)
+                e.press(50.0, at.to_f32() * 9.0, 2, false)
+                e.drag(10.0, 10.0)
+                e.refresh(look, false)
+                assert e.doc.text.is_char_boundary(e.doc.sel.caret)
+            }
+        }
+    }
+}
+
+test "words that read from right to left go in that order" {
+    provide { Ruler.Even } {
+        let e: Editor = edited("ދިވެހި ބަސް\none ދިވެހި ބަސް two", 0, false)
+        let right: view Lay = e.lays[e.placed[0].lay]
+        assert right.pieces[0].x > right.pieces[1].x
+        // A line that starts that way ends at the right edge.
+        assert right.pieces[0].x + right.pieces[0].w > e.room() - 1.0
+        let mixed: view Lay = e.lays[e.placed[1].lay]
+        assert mixed.pieces[0].x < mixed.pieces[2].x && mixed.pieces[2].x < mixed.pieces[1].x && mixed.pieces[1].x < mixed.pieces[3].x
+    }
+}

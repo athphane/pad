@@ -1,0 +1,382 @@
+/// The text being edited: the selection, the edits, and undo.
+namespace desk
+
+@derive(Copy, Eq, Show)
+pub struct Sel {
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+}
+
+pub fn Sel.at(caret: u64) -> Sel { Sel { anchor: caret, caret } }
+pub fn Sel.from(s: Sel) -> u64 { std.num.min(s.anchor, s.caret) }
+pub fn Sel.to(s: Sel) -> u64 { std.num.max(s.anchor, s.caret) }
+pub fn Sel.is_empty(s: Sel) -> bool { s.anchor == s.caret }
+
+/// What makes edits join the undo step before them.
+@derive(Copy, Eq, Show)
+pub enum Join { Never, Typing, Erasing, Answer }
+
+/// One undo step: the edits that take it back, made in this order.
+priv struct Step {
+    back: Vec<Splice>
+    sel: Sel
+    join: Join
+    at_ns: u64
+}
+
+/// Typing after a pause this long starts a new undo step.
+priv const PAUSE_NS: u64 = 1_000_000_000
+priv const MAX_STEPS: u64 = 1000
+
+pub struct Doc {
+    pub text: str = ""
+    pub sel: Sel = Sel {}
+    /// Where an answer being written goes. It moves along with edits around it.
+    pub target: Option<Sel> = .None
+    /// Counts changes to the text.
+    pub rev: u64 = 0
+    priv undo: Vec<Step> = []
+    priv redo: Vec<Step> = []
+}
+
+pub fn Doc.open(text: str) -> Doc { Doc { text: text.clone() } }
+
+pub fn Doc.selected(d: Doc) -> str { d.text[d.sel.from()..d.sel.to()].clone() }
+
+/// The nearest place a caret can be before `at`, which keeps emoji and accents whole.
+pub fn before(text: str, at: u64) -> u64 { if at == 0 { 0 } else { ui.doc.boundary(text, at - 1, .Before) } }
+pub fn behind(text: str, at: u64) -> u64 { if at >= text.len() { text.len() } else { ui.doc.boundary(text, at + 1, .After) } }
+
+pub fn word_before(text: str, from: u64) -> u64 {
+    let b: [u8] = text
+    let at: u64 = from
+    while at > 0 && (b[at - 1] == ' ' || b[at - 1] == 10) { at -= 1 }
+    if at > 0 && !is_word_byte(b[at - 1]) {
+        while at > 0 && !is_word_byte(b[at - 1]) && b[at - 1] != ' ' && b[at - 1] != 10 { at -= 1 }
+        return at
+    }
+    while at > 0 && is_word_byte(b[at - 1]) { at -= 1 }
+    at
+}
+
+pub fn word_behind(text: str, from: u64) -> u64 {
+    let b: [u8] = text
+    let at: u64 = from
+    while at < b.len() && (b[at] == ' ' || b[at] == 10) { at += 1 }
+    if at < b.len() && !is_word_byte(b[at]) {
+        while at < b.len() && !is_word_byte(b[at]) && b[at] != ' ' && b[at] != 10 { at += 1 }
+        return at
+    }
+    while at < b.len() && is_word_byte(b[at]) { at += 1 }
+    at
+}
+
+pub fn line_start(text: str, from: u64) -> u64 {
+    let b: [u8] = text
+    let at: u64 = from
+    while at > 0 && b[at - 1] != 10 { at -= 1 }
+    at
+}
+
+pub fn line_end(text: str, from: u64) -> u64 {
+    let b: [u8] = text
+    let at: u64 = from
+    while at < b.len() && b[at] != 10 { at += 1 }
+    at
+}
+
+/// Swaps in the new text and moves everything that points into it. Returns the edit that undoes this one.
+priv fn Doc.swap(mut d: Doc, e: Splice) -> Splice {
+    let back = Splice { from: e.from, to: e.from + e.insert.len(), insert: d.text[e.from..e.to].clone() }
+    let one: Vec<Splice> = [e.clone()]
+    d.sel = Sel { anchor: moved(d.sel.anchor, one, true), caret: moved(d.sel.caret, one, true) }
+    if d.target is .Some(t) {
+        let from: u64 = moved(t.from(), one, true)
+        d.target = .Some(Sel { anchor: from, caret: std.num.max(from, moved(t.to(), one, false)) })
+    }
+    d.text = spliced(d.text, one)
+    d.rev += 1
+    back
+}
+
+/// Makes one edit as part of an undo step.
+pub fn Doc.edit(mut d: Doc, from: u64, to: u64, insert: str, join: Join, now_ns: u64) {
+    if from == to && insert.is_empty() { return }
+    let sel: Sel = d.sel
+    let back: Splice = d.swap(Splice { from, to, insert: insert.clone() })
+    d.redo.clear()
+    let n: u64 = d.undo.len()
+    if n > 0 && !(join is .Never) && d.undo[n - 1].join == join && (join is .Answer || now_ns - std.num.min(now_ns, d.undo[n - 1].at_ns) < PAUSE_NS) {
+        let last: u64 = d.undo[n - 1].back.len() - 1
+        let old: Splice = d.undo[n - 1].back[0].clone()
+        d.undo[n - 1].at_ns = now_ns
+        // Runs of typing or erasing fold into one splice. Anything else goes in front, to be undone first.
+        if last == 0 && back.from == old.to && back.insert.is_empty() {
+            d.undo[n - 1].back[0].to = back.to
+        } else if last == 0 && back.from == back.to && back.from + back.insert.len() == old.from && old.from == old.to {
+            d.undo[n - 1].back[0] = Splice { from: back.from, to: back.from, insert: "${back.insert}${old.insert}" }
+        } else {
+            let all: Vec<Splice> = [back]
+            all.append_cloned(d.undo[n - 1].back)
+            d.undo[n - 1].back = move all
+        }
+        return
+    }
+    d.undo.push(Step { back: [back], sel, join, at_ns: now_ns })
+    if d.undo.len() > MAX_STEPS { d.undo = d.undo.slice(d.undo.len() - MAX_STEPS, d.undo.len()) }
+}
+
+/// Replaces the selection and leaves the caret after the new text.
+pub fn Doc.put(mut d: Doc, text: str, join: Join, now_ns: u64) {
+    let from: u64 = d.sel.from()
+    let same: Join = if d.sel.is_empty() { join } else { .Never }
+    d.edit(from, d.sel.to(), text, same, now_ns)
+    d.sel = Sel.at(from + text.len())
+}
+
+priv fn Doc.take_back(mut d: Doc, step: Step) -> Step {
+    let forward: Vec<Splice> = []
+    let sel: Sel = d.sel
+    for e in step.back { forward.push(d.swap(e)) }
+    forward.reverse()
+    let n: u64 = d.text.len()
+    d.sel = Sel { anchor: std.num.min(step.sel.anchor, n), caret: std.num.min(step.sel.caret, n) }
+    Step { back: forward, sel, join: .Never, at_ns: 0 }
+}
+
+pub fn Doc.undo(mut d: Doc) -> bool {
+    let .Ok(step) = try d.undo.pop() else { return false }
+    let other: Step = d.take_back(step)
+    d.redo.push(move other)
+    true
+}
+
+pub fn Doc.redo(mut d: Doc) -> bool {
+    let .Ok(step) = try d.redo.pop() else { return false }
+    let other: Step = d.take_back(step)
+    d.undo.push(move other)
+    true
+}
+
+/// Rewrites undo steps so they still fit after someone else's edit. A step that overlaps the edit
+/// is dropped along with the older ones, since they no longer describe this text.
+priv fn rebase(mut steps: Vec<Step>, edit: Splice) {
+    let e: Splice = edit.clone()
+    let s: u64 = steps.len()
+    while s > 0 {
+        s -= 1
+        for i in 0..steps[s].back.len() {
+            let b: Splice = steps[s].back[i].clone()
+            if e.to <= b.from && !(e.from == b.from && e.from == e.to && b.from < b.to) {
+                steps[s].back[i].from = b.from + e.insert.len() - (e.to - e.from)
+                steps[s].back[i].to = b.to + e.insert.len() - (e.to - e.from)
+            } else if e.from >= b.to {
+                e.from = e.from + b.insert.len() - (b.to - b.from)
+                e.to = e.to + b.insert.len() - (b.to - b.from)
+            } else {
+                steps = steps.slice(s + 1, steps.len())
+                return
+            }
+        }
+        steps[s].sel = Sel { anchor: moved(steps[s].sel.anchor, [e.clone()], false), caret: moved(steps[s].sel.caret, [e.clone()], false) }
+    }
+}
+
+/// Makes edits that came from another device. They are not undone by undo.
+pub fn Doc.merge(mut d: Doc, edits: Vec<Splice>) {
+    // Last first, so that earlier offsets stay right.
+    let i: u64 = edits.len()
+    while i > 0 {
+        i -= 1
+        let e: Splice = edits[i].clone()
+        // Someone typing exactly at the caret should not push it along.
+        let caret_stays: bool = e.from == e.to && d.sel.is_empty() && d.sel.caret == e.from
+        let _ = d.swap(e)
+        if caret_stays { d.sel = Sel.at(e.from) }
+        rebase(mut d.undo, e)
+        rebase(mut d.redo, e)
+    }
+}
+
+/// Backspace: the selection, the list marker the caret is right behind, or one character.
+pub fn Doc.erase(mut d: Doc, word: bool, now_ns: u64) {
+    if !d.sel.is_empty() { d.put("", .Never, now_ns); return }
+    let at: u64 = d.sel.caret
+    if at == 0 { return }
+    let from: u64 = if word { word_before(d.text, at) } else {
+        let head: u64 = line_start(d.text, at)
+        let mark: ListMark = list_mark(d.text[head..line_end(d.text, at)])
+        // Two spaces of indent go at once.
+        if mark.len > 0 && at == head + mark.len { head + mark.indent }
+        else if at - head >= 2 && d.text[head..at].trim().is_empty() && !d.text[head..at].contains("\t") { at - 2 }
+        else { before(d.text, at) }
+    }
+    d.edit(from, at, "", if word { .Never } else { .Erasing }, now_ns)
+    d.sel = Sel.at(from)
+}
+
+pub fn Doc.erase_ahead(mut d: Doc, word: bool, now_ns: u64) {
+    if !d.sel.is_empty() { d.put("", .Never, now_ns); return }
+    let at: u64 = d.sel.caret
+    d.edit(at, if word { word_behind(d.text, at) } else { behind(d.text, at) }, "", .Never, now_ns)
+    d.sel = Sel.at(at)
+}
+
+/// The list marker at the start of a line, spaces included.
+@derive(Copy, Eq, Show)
+pub struct ListMark {
+    pub indent: u64 = 0
+    /// Everything before the item's own text, or 0 if the line is not a list item or quote.
+    pub len: u64 = 0
+    /// The number of an ordered item.
+    pub number: Option<u64> = .None
+    pub quote: bool = false
+    /// The box of a task, as `true` when it is ticked.
+    pub task: Option<bool> = .None
+}
+
+pub fn list_mark(line: str) -> ListMark {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && (b[i] == ' ' || b[i] == 9) { i += 1 }
+    let m = ListMark { indent: i }
+    if i >= b.len() { return m }
+    if b[i] == '>' {
+        while i < b.len() && (b[i] == '>' || b[i] == ' ') { i += 1 }
+        return ListMark { len: i, quote: true, ..m }
+    }
+    if b[i] == '-' || b[i] == '*' || b[i] == '+' {
+        i += 1
+    } else {
+        let n: u64 = 0
+        let from: u64 = i
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' && i - from < 9 { n = n * 10 + (b[i] - '0').to_u64(); i += 1 }
+        if i == from || i >= b.len() || (b[i] != '.' && b[i] != ')') { return m }
+        i += 1
+        m.number = .Some(n)
+    }
+    if i >= b.len() || b[i] != ' ' { return ListMark { indent: m.indent } }
+    i += 1
+    m.len = i
+    if i + 3 <= b.len() && b[i] == '[' && b[i + 2] == ']' && (i + 3 == b.len() || b[i + 3] == ' ') {
+        if b[i + 1] == ' ' { m.task = .Some(false) }
+        if b[i + 1] == 'x' || b[i + 1] == 'X' { m.task = .Some(true) }
+        if m.task is .Some(_) { m.len = std.num.min(i + 4, b.len()) }
+    }
+    m
+}
+
+/// Enter: carries a list or quote on, or ends it when the item is empty.
+pub fn Doc.enter(mut d: Doc, plain: bool, now_ns: u64) {
+    let head: u64 = line_start(d.text, d.sel.from())
+    let line: str = d.text[head..line_end(d.text, d.sel.from())].clone()
+    let m: ListMark = list_mark(line)
+    if plain || d.sel.from() < head + m.len { d.put("\n", .Never, now_ns); return }
+    if m.len == 0 {
+        // Keep the indent of the line, as code needs it.
+        d.put("\n${line[..m.indent]}", .Never, now_ns)
+        return
+    }
+    if d.sel.is_empty() && line[m.len..].trim().is_empty() {
+        d.edit(head, head + line.len(), "", .Never, now_ns)
+        d.sel = Sel.at(head)
+        return
+    }
+    let next: str = "\n"
+    match m.number {
+        .Some(n) => {
+            next.push(line[..m.indent])
+            next.push("${n + 1}")
+            // The stop or bracket that this list uses.
+            let at: u64 = m.indent
+            let b: [u8] = line
+            while b[at] >= '0' && b[at] <= '9' { at += 1 }
+            next.push(line[at..at + 1])
+            next.push(" ")
+        }
+        .None => next.push(line[..if m.task is .Some(_) { m.indent + 2 } else { m.len }])
+    }
+    if m.task is .Some(_) { next.push("[ ] ") }
+    d.put(next, .Never, now_ns)
+}
+
+/// Tab and Shift+Tab: moves the selected lines in or out by two spaces, or types two spaces.
+pub fn Doc.indent(mut d: Doc, out: bool, now_ns: u64) {
+    let first: u64 = line_start(d.text, d.sel.from())
+    let item: bool = list_mark(d.text[first..line_end(d.text, first)]).len > 0
+    if !out && !item && d.sel.is_empty() { d.put("  ", .Never, now_ns); return }
+    let last: u64 = line_end(d.text, d.sel.to())
+    let made: str = ""
+    let sel: Sel = d.sel
+    let edits: Vec<Splice> = []
+    let at: u64 = first
+    loop {
+        let end: u64 = line_end(d.text, at)
+        let line: str = d.text[at..end].clone()
+        if out {
+            let n: u64 = if line.starts_with("  ") { 2 } else if line.starts_with(" ") || line.starts_with("\t") { 1 } else { 0 }
+            if n > 0 { edits.push(Splice { from: at, to: at + n, insert: "" }) }
+            made.push(line[n..])
+        } else {
+            if !line.is_empty() { edits.push(Splice { from: at, to: at, insert: "  " }); made.push("  ") }
+            made.push(line)
+        }
+        if end >= last { break }
+        made.push("\n")
+        at = end + 1
+    }
+    if edits.is_empty() { return }
+    d.edit(first, last, made, .Never, now_ns)
+    d.sel = Sel { anchor: moved(sel.anchor, edits, true), caret: moved(sel.caret, edits, true) }
+}
+
+/// Ctrl+B and Ctrl+I: puts `mark` around the selection or the word at the caret, or takes it off.
+pub fn Doc.wrap(mut d: Doc, mark: str, now_ns: u64) {
+    let from: u64 = d.sel.from()
+    let to: u64 = d.sel.to()
+    let b: [u8] = d.text
+    if from == to {
+        while from > 0 && is_word_byte(b[from - 1]) { from -= 1 }
+        while to < b.len() && is_word_byte(b[to]) { to += 1 }
+    }
+    let n: u64 = mark.len()
+    if from >= n && to + n <= d.text.len() && d.text[from - n..from] == mark && d.text[to..to + n] == mark {
+        let inner: str = d.text[from..to].clone()
+        d.edit(from - n, to + n, inner, .Never, now_ns)
+        d.sel = Sel { anchor: from - n, caret: to - n }
+        return
+    }
+    let inner: str = d.text[from..to].clone()
+    d.edit(from, to, "$mark$inner$mark", .Never, now_ns)
+    d.sel = if from == to { Sel.at(from + n) } else { Sel { anchor: from + n, caret: to + n } }
+}
+
+/// Ticks or clears the box of the task on the line that starts at `line`.
+pub fn Doc.tick(mut d: Doc, line: u64, now_ns: u64) {
+    let m: ListMark = list_mark(d.text[line..line_end(d.text, line)])
+    let .Some(done) = m.task else { return }
+    let b: [u8] = d.text
+    let at: u64 = line
+    while b[at] != '[' { at += 1 }
+    let sel: Sel = d.sel
+    d.edit(at + 1, at + 2, if done { " " } else { "x" }, .Never, now_ns)
+    d.sel = sel
+}
+
+/// Adds more of an answer at its target. The first piece replaces what was selected.
+pub fn Doc.answer(mut d: Doc, text: str, now_ns: u64) {
+    let .Some(t) = d.target else { return }
+    let follows: bool = d.sel.is_empty() && d.sel.caret == t.to() || d.sel == t
+    let sel: Sel = d.sel
+    d.edit(t.from(), t.to(), text, .Answer, now_ns)
+    let end: u64 = t.from() + text.len()
+    d.target = .Some(Sel.at(end))
+    // The caret goes along unless the person has moved it away.
+    if follows { d.sel = Sel.at(end) } else { d.sel = Sel { anchor: moved(sel.anchor, [Splice { from: t.from(), to: t.to(), insert: text.clone() }], false), caret: moved(sel.caret, [Splice { from: t.from(), to: t.to(), insert: text.clone() }], false) } }
+}
+
+/// Closes the undo step, so that later typing is not taken back with it.
+pub fn Doc.end_step(mut d: Doc) {
+    let n: u64 = d.undo.len()
+    if n > 0 { d.undo[n - 1].join = .Never }
+}

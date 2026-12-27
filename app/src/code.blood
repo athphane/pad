@@ -1,0 +1,420 @@
+/// Colours for fenced code. The `syntax` package reads the languages it knows; the lexer here
+/// covers the other common ones, in enough detail to colour them.
+namespace desk
+
+/// Bytes up to `to`, from where the one before it ended, are of one tone.
+@derive(Copy, Eq, Show)
+pub struct Tint { pub to: u64, pub tone: syntax.Tone }
+
+/// A language that differs from its neighbours only in words and marks.
+priv struct Grammar {
+    words: str
+    /// Starts a comment that runs to the end of the line.
+    line: Vec<str> = ["//"]
+    open: str = "/*"
+    close: str = "*/"
+    quotes: str = "\"'"
+    /// Quotes whose text can go on over several lines.
+    long: str = "`"
+    /// Marks that belong to the name behind them, as in `$name` or `@name`.
+    sigils: str = ""
+    /// Marks that can be inside a name.
+    joins: str = "_"
+    any_case: bool = false
+    /// Names with a capital first are types.
+    caps: bool = true
+}
+
+priv const PHP: str = "abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enddeclare endfor endforeach endif endswitch endwhile enum extends final finally fn for foreach from function global goto if implements include include_once instanceof insteadof interface isset list match mixed namespace new never object or print private protected public readonly require require_once return self static string int float bool iterable switch throw trait try unset use var void while xor yield"
+priv const GO: str = "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var any bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr"
+priv const JAVA: str = "abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new non-sealed package permits private protected public record return sealed short static strictfp super switch synchronized this throw throws transient try var void volatile while yield"
+priv const CSHARP: str = "abstract as async await base bool break byte case catch char checked class const continue decimal default delegate do double dynamic else enum event explicit extern finally fixed float for foreach from get global goto if implicit in init int interface internal is let lock long namespace new nint nuint object operator orderby out override params partial private protected public readonly record ref required return sbyte sealed select set short sizeof stackalloc static string struct switch this throw try typeof uint ulong unchecked unsafe ushort using var virtual void volatile when where while with yield"
+priv const RUBY: str = "alias and attr_accessor attr_reader attr_writer begin break case class def defined? do else elsif end ensure extend for if in include loop module next not or private protected public raise redo require require_relative rescue retry return self super then undef unless until when while yield"
+priv const LUA: str = "and break do else elseif end for function goto if in local not or repeat return then until while"
+priv const DART: str = "abstract as assert async await base bool break case catch class const continue covariant default deferred do double dynamic else enum export extends extension external factory final finally for get hide if implements import in int interface is late library mixin new num of on operator part required rethrow return sealed set show static super switch sync this throw try typedef var void when while with yield"
+priv const SCALA: str = "abstract case catch class def do else enum export extends extension final finally for forSome given if implicit import inline lazy match new object opaque open override package private protected return sealed super then this throw trait transparent try type using val var while with yield"
+priv const ELIXIR: str = "after alias and case catch cond def defdelegate defexception defguard defimpl defmacro defmodule defp defprotocol defstruct do else end fn for if import in not or quote raise receive require rescue try unless unquote use when with"
+priv const HASKELL: str = "case class data default deriving do else family forall foreign hiding if import in infix infixl infixr instance let mdo module newtype of pattern proc qualified rec then type where"
+priv const ZIG: str = "addrspace align allowzero and anyframe anytype asm async await bool break callconv catch comptime const continue defer else enum errdefer error export extern f32 f64 fn for i8 i16 i32 i64 if inline isize linksection noalias noinline nosuspend opaque or orelse packed pub resume return struct suspend switch test threadlocal try type u8 u16 u32 u64 union unreachable usingnamespace usize var void volatile while"
+priv const NIX: str = "assert else if in inherit let or rec then with import builtins"
+priv const DOCKER: str = "add arg as cmd copy entrypoint env expose from healthcheck label maintainer onbuild run shell stopsignal user volume workdir"
+priv const MAKE: str = "define else endef endif export ifdef ifeq ifndef ifneq include override unexport vpath"
+priv const POWERSHELL: str = "begin break catch class continue data do dynamicparam else elseif end enum exit filter finally for foreach from function hidden if in param process return static switch throw trap try until using while"
+priv const GRAPHQL: str = "directive enum extend fragment implements input interface mutation on query repeatable scalar schema subscription type union"
+priv const PROTO: str = "bool bytes double enum extend fixed32 fixed64 float import int32 int64 map message oneof option optional package public repeated required reserved returns rpc service sint32 sint64 stream string syntax uint32 uint64"
+priv const R: str = "break else for function if in library next repeat require return while"
+priv const PERL: str = "bless die do each else elsif eq for foreach ge gt if keys last le local lt map my ne next no our package print push qw ref return say shift sort sub unless until unshift use values wantarray warn while"
+
+priv fn grammar_of(lang: str) -> Option<Grammar> {
+    .Some(match lang {
+        "php" | "php8" => Grammar { words: PHP, line: ["//", "#"], long: "\"'`", sigils: "$", any_case: true }
+        "go" | "golang" => Grammar { words: GO }
+        "java" | "groovy" | "gradle" => Grammar { words: JAVA, sigils: "@", joins: "_$" }
+        "cs" | "csharp" | "c#" => Grammar { words: CSHARP }
+        "rb" | "ruby" => Grammar { words: RUBY, line: ["#"], open: "=begin", close: "=end", sigils: "@$:", joins: "_?!" }
+        "lua" => Grammar { words: LUA, line: ["--"], open: "--[[", close: "]]" }
+        "dart" => Grammar { words: DART, sigils: "@" }
+        "scala" | "sc" => Grammar { words: SCALA, sigils: "@" }
+        "ex" | "exs" | "elixir" => Grammar { words: ELIXIR, line: ["#"], open: "", long: "", sigils: "@:", joins: "_?!" }
+        "hs" | "haskell" | "elm" => Grammar { words: HASKELL, line: ["--"], open: "{-", close: "-}", quotes: "\"", long: "", joins: "_'" }
+        "zig" => Grammar { words: ZIG, open: "", long: "", sigils: "@" }
+        "nix" => Grammar { words: NIX, line: ["#"], quotes: "\"", long: "", joins: "_-'" }
+        "docker" | "dockerfile" | "containerfile" => Grammar { words: DOCKER, line: ["#"], open: "", long: "", sigils: "$", any_case: true, caps: false }
+        "make" | "makefile" | "mk" => Grammar { words: MAKE, line: ["#"], open: "", long: "", joins: "_-", caps: false }
+        "ps1" | "powershell" | "pwsh" => Grammar { words: POWERSHELL, line: ["#"], open: "<#", close: "#>", long: "", sigils: "$", joins: "_-", any_case: true, caps: false }
+        "graphql" | "gql" => Grammar { words: GRAPHQL, line: ["#"], open: "", long: "", sigils: "$@" }
+        "proto" | "protobuf" => Grammar { words: PROTO }
+        "r" => Grammar { words: R, line: ["#"], open: "", joins: "_." , caps: false }
+        "pl" | "perl" => Grammar { words: PERL, line: ["#"], open: "", sigils: "$@%", caps: false }
+        _ => return .None
+    })
+}
+
+/// The name that the `syntax` package has for a language.
+priv fn known_as(lang: str) -> str {
+    match lang {
+        "node" | "nodejs" | "es6" => "js"
+        "ini" | "env" | "dotenv" | "conf" | "cfg" | "properties" | "editorconfig" | "docker-compose" => "toml"
+        "shellscript" | "shell-session" | "terminal" => "sh"
+        "jsonl" | "ndjson" | "geojson" => "json"
+        "ipython" | "gdscript" => "py"
+        "arduino" | "cuda" | "glsl" | "hlsl" | "wgsl" => "cpp"
+        "pgsql" | "mariadb" => "sql"
+        _ => lang.clone()
+    }
+}
+
+/// The language a fence names: ```` ```php title="x" ```` and ```` ```{.php} ```` both mean `php`.
+pub fn fence_lang(line: str) -> str {
+    let b: [u8] = line
+    let from: u64 = 0
+    while from < b.len() && (b[from] == ' ' || b[from] == '`' || b[from] == '~' || b[from] == '{' || b[from] == '.') { from += 1 }
+    let to: u64 = from
+    while to < b.len() && b[to] != ' ' && b[to] != ',' && b[to] != '{' && b[to] != '}' && b[to] != ':' && b[to] != 9 { to += 1 }
+    line[from..to].lower()
+}
+
+/// Colours the lines of one block. A line without tints is plain.
+pub fn tint_lines(lang: str, lines: Vec<str>) -> Vec<Vec<Tint>> {
+    let out: Vec<Vec<Tint>> = []
+    let state: u8 = 0
+    match lang {
+        "css" | "scss" | "sass" | "less" => {
+            for l in lines { out.push(css_line(l, mut state)) }
+            return out
+        }
+        "html" | "htm" | "xhtml" | "xml" | "svg" | "vue" | "svelte" | "astro" | "blade" | "twig" | "jinja" | "handlebars" | "erb" => return markup(lines)
+        _ => {}
+    }
+    if grammar_of(lang) is .Some(g) {
+        let words: Set<str> = word_set(g)
+        for l in lines { out.push(own_line(g, words, l, mut state)) }
+        return out
+    }
+    let lexer: syntax.Lexer = syntax.start(known_as(lang))
+    for l in lines { out.push(known_line(mut lexer, l)) }
+    out
+}
+
+priv fn known_line(mut lexer: syntax.Lexer, line: str) -> Vec<Tint> {
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut spans)
+    let out: Vec<Tint> = []
+    for s in spans { put(mut out, std.num.min(s.end, line.len()), s.tone) }
+    out
+}
+
+/// Adds a run, or lengthens the last one if it has the same tone.
+priv fn put(mut out: Vec<Tint>, to: u64, tone: syntax.Tone) {
+    let n: u64 = out.len()
+    if n > 0 && out[n - 1].to >= to { return }
+    if n > 0 && out[n - 1].tone == tone { out[n - 1].to = to } else { out.push(Tint { to, tone }) }
+}
+
+priv fn word_set(g: Grammar) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for w in g.words.split(" ") { out.insert(w.clone()) }
+    out
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128 }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn has(set: str, c: u8) -> bool {
+    let b: [u8] = set
+    for x in b { if x == c { return true } }
+    false
+}
+
+priv fn starts(line: str, at: u64, mark: str) -> bool {
+    let b: [u8] = line
+    let m: [u8] = mark
+    if m.is_empty() || at + m.len() > b.len() { return false }
+    for i in 0..m.len() { if b[at + i] != m[i] { return false } }
+    true
+}
+
+/// Where `mark` ends, looking from `at`, or nothing if it is not on the line.
+priv fn past(line: str, at: u64, mark: str) -> Option<u64> {
+    let i: u64 = at
+    while i < line.len() { if starts(line, i, mark) { return .Some(i + mark.len()) }; i += 1 }
+    .None
+}
+
+/// Where the string that began before `at` ends, and whether it does.
+priv fn past_quote(line: str, at: u64, quote: u8) -> (u64, bool) {
+    let b: [u8] = line
+    let i: u64 = at
+    while i < b.len() {
+        if b[i] == 92 { i += 2; continue }
+        if b[i] == quote { return (i + 1, true) }
+        i += 1
+    }
+    (b.len(), false)
+}
+
+priv fn number_end(line: str, at: u64) -> u64 {
+    let b: [u8] = line
+    let i: u64 = at
+    while i < b.len() && (is_digit(b[i]) || is_letter(b[i]) && b[i] < 128 || b[i] == '_' || (b[i] == '.' && i + 1 < b.len() && is_digit(b[i + 1]))) { i += 1 }
+    i
+}
+
+/// `state` is 0 between tokens, 1 in a block comment, or the quote of a string that is still open.
+priv fn own_line(g: Grammar, words: Set<str>, line: str, mut state: u8) -> Vec<Tint> {
+    let out: Vec<Tint> = []
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let i: u64 = 0
+    // The last mark, to tell a member from a plain name.
+    let member: bool = false
+    if state == 1 {
+        let .Some(end) = past(line, 0, g.close) else { put(mut out, n, .Comment); return out }
+        put(mut out, end, .Comment)
+        state = 0
+        i = end
+    } else if state != 0 {
+        let (end, closed) = past_quote(line, 0, state)
+        put(mut out, end, .StringLit)
+        if !closed { return out }
+        state = 0
+        i = end
+    }
+    while i < n {
+        let c: u8 = b[i]
+        if c == ' ' || c == 9 { i += 1; put(mut out, i, .Space); continue }
+        if starts(line, i, g.open) {
+            let end: Option<u64> = past(line, i + g.open.len(), g.close)
+            if end is .None { state = 1 }
+            i = end ?? n
+            put(mut out, i, .Comment)
+            continue
+        }
+        let comment: bool = false
+        // `#[` starts an attribute in PHP, and `#` in the middle of a word is not a comment.
+        for m in g.line { if starts(line, i, m) && !(c == '#' && ((g.line.len() > 1 && i + 1 < n && b[i + 1] == '[') || (i > 0 && is_letter(b[i - 1])))) { comment = true } }
+        if comment { put(mut out, n, .Comment); return out }
+        if has(g.quotes, c) || has(g.long, c) {
+            let (end, closed) = past_quote(line, i + 1, c)
+            if !closed && has(g.long, c) { state = c }
+            i = end
+            put(mut out, i, .StringLit)
+            member = false
+            continue
+        }
+        if is_digit(c) {
+            i = number_end(line, i)
+            put(mut out, i, .Number)
+            member = false
+            continue
+        }
+        let marked: bool = has(g.sigils, c) && i + 1 < n && (is_letter(b[i + 1]) || b[i + 1] == '_' || b[i + 1] == c) && !(c == ':' && i > 0 && b[i - 1] == ':')
+        if marked || is_letter(c) || c == '_' {
+            let from: u64 = i
+            while marked && i < n && b[i] == c { i += 1 }
+            while i < n && (is_letter(b[i]) || is_digit(b[i]) || b[i] == '_' || (has(g.joins, b[i]) && (b[i] != '-' || i + 1 < n && is_letter(b[i + 1])))) { i += 1 }
+            let word: str = line[from..i].clone()
+            let after: u64 = i
+            while after < n && b[after] == ' ' { after += 1 }
+            let called: bool = after < n && b[after] == '('
+            let small: str = word.lower()
+            put(mut out, i, if marked { if c == '@' && !has(g.sigils, '$') { .Function } else { .Variable } }
+                else if !member && words.contains(if g.any_case { small.clone() } else { word.clone() }) { .Keyword }
+                else if small == "true" || small == "false" || small == "null" || small == "nil" || small == "iota" || word == "this" || word == "self" || word == "super" { .Constant }
+                else if called { .Function }
+                else if g.caps && c >= 'A' && c <= 'Z' { if i - from > 1 && word == word.upper() { .Constant } else { .Type } }
+                else if member { .Property }
+                else { .Plain })
+            member = false
+            continue
+        }
+        if starts(line, i, "<?php") || starts(line, i, "<?=") || starts(line, i, "?>") {
+            i += if starts(line, i, "<?php") { 5 } else if starts(line, i, "<?=") { 3 } else { 2 }
+            put(mut out, i, .Keyword)
+            continue
+        }
+        // Between two dots, as in a range, there is no member.
+        member = (c == '.' && (i == 0 || b[i - 1] != '.')) || (c == '>' && i > 0 && b[i - 1] == '-') || (c == ':' && i > 0 && b[i - 1] == ':')
+        i += 1
+        put(mut out, i, if has("()[]{};,", c) { .Punctuation } else { .Operator })
+    }
+    out
+}
+
+/// `state` is 1 in a comment, 2 between braces and 0 elsewhere.
+priv fn css_line(line: str, mut state: u8) -> Vec<Tint> {
+    let out: Vec<Tint> = []
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let value: bool = false
+    if state >= 4 {
+        let .Some(end) = past(line, 0, "*/") else { put(mut out, n, .Comment); return out }
+        put(mut out, end, .Comment)
+        state -= 4
+        i = end
+    }
+    // A line that opens a block is a selector, even inside another block.
+    let selects: bool = line.contains("{") || line.trim().ends_with(",") && !line.contains(":")
+    while i < n {
+        let c: u8 = b[i]
+        if c == ' ' || c == 9 { i += 1; put(mut out, i, .Space); continue }
+        if starts(line, i, "/*") {
+            let end: Option<u64> = past(line, i + 2, "*/")
+            if end is .None { state += 4 }
+            i = end ?? n
+            put(mut out, i, .Comment)
+            continue
+        }
+        if starts(line, i, "//") && (i == 0 || b[i - 1] != ':') { put(mut out, n, .Comment); return out }
+        if c == '"' || c == 39 {
+            let (end, _) = past_quote(line, i + 1, c)
+            i = end
+            put(mut out, i, .StringLit)
+            continue
+        }
+        if c == '{' { state = 2; value = false; selects = line[i..].contains("{") && line[i + 1..].contains("{") }
+        if c == '}' { state = 0; value = false }
+        if c == ';' { value = false }
+        if c == ':' && state == 2 && !selects { value = true }
+        let inside: bool = value || (state == 2 && !selects)
+        if is_digit(c) || ((c == '.' || c == '-') && i + 1 < n && is_digit(b[i + 1])) || (c == '#' && value) {
+            i += 1
+            while i < n && (is_digit(b[i]) || is_letter(b[i]) || b[i] == '.' || b[i] == '%') { i += 1 }
+            put(mut out, i, .Number)
+            continue
+        }
+        if is_letter(c) || c == '-' || c == '_' || ((c == '@' || c == '$' || c == '.' || c == '#' || c == '&') && i + 1 < n && (is_letter(b[i + 1]) || b[i + 1] == '-' || b[i + 1] == '_')) {
+            let from: u64 = i
+            i += 1
+            while i < n && (is_letter(b[i]) || is_digit(b[i]) || b[i] == '-' || b[i] == '_') { i += 1 }
+            put(mut out, i, if c == '@' { .Keyword }
+                else if c == '$' || starts(line, from, "--") { .Variable }
+                else if i < n && b[i] == '(' { .Function }
+                else if value { .Plain }
+                else if inside { .Property }
+                else if c == '.' || c == '#' || c == '&' { .Type }
+                else { .Keyword })
+            continue
+        }
+        i += 1
+        put(mut out, i, if has("(){};,", c) { .Punctuation } else { .Operator })
+    }
+    out
+}
+
+/// HTML and its relatives, with the scripts and styles inside.
+priv fn markup(lines: Vec<str>) -> Vec<Vec<Tint>> {
+    let out: Vec<Vec<Tint>> = []
+    let state: u8 = 0
+    // What an open tag's text is: 1 for a script, 2 for a style.
+    let inner: u8 = 0
+    let lexer: syntax.Lexer = syntax.start("js")
+    let css: u8 = 0
+    for l in lines {
+        let small: str = l.lower()
+        if inner == 1 && !small.contains("</script") { out.push(known_line(mut lexer, l)); continue }
+        if inner == 2 && !small.contains("</style") { out.push(css_line(l, mut css)); continue }
+        inner = 0
+        out.push(markup_line(l, mut state))
+        if state == 0 {
+            if small.contains("<script") && !small.contains("</script") { inner = 1; lexer.reset() }
+            if small.contains("<style") && !small.contains("</style") { inner = 2; css = 0 }
+        }
+    }
+    out
+}
+
+/// `state` is 0 in text, 1 in a comment, 2 in a tag, or the quote of an open attribute.
+priv fn markup_line(line: str, mut state: u8) -> Vec<Tint> {
+    let out: Vec<Tint> = []
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if state == 1 {
+            let end: Option<u64> = past(line, i, "-->")
+            if end is .Some(_) { state = 0 }
+            i = end ?? n
+            put(mut out, i, .Comment)
+            continue
+        }
+        if state > 2 {
+            let end: Option<u64> = past(line, i, if state == 39 { "'" } else { "\"" })
+            if end is .Some(_) { state = 2 }
+            i = end ?? n
+            put(mut out, i, .StringLit)
+            continue
+        }
+        if starts(line, i, "<!--") || starts(line, i, "{{--") {
+            let blade: bool = c == '{'
+            let end: Option<u64> = past(line, i + 4, if blade { "--}}" } else { "-->" })
+            if end is .None && !blade { state = 1 }
+            i = end ?? n
+            put(mut out, i, .Comment)
+            continue
+        }
+        if state == 0 {
+            let shut: str = if starts(line, i, "{!!") { "!!}" } else if starts(line, i, "{{") { "}}" } else if starts(line, i, "{%") { "%}" } else if starts(line, i, "<%") { "%>" } else if starts(line, i, "<?") { "?>" } else { "" }
+            if !shut.is_empty() {
+                let end: u64 = past(line, i + 2, shut) ?? n
+                put(mut out, std.num.min(i + 2, end), .Punctuation)
+                if end >= i + 2 + shut.len() { put(mut out, end - shut.len(), .Variable) }
+                put(mut out, end, .Punctuation)
+                i = end
+                continue
+            }
+            // `@if` and its kind in Blade, but not the middle of an address.
+            if c == '@' && i + 1 < n && is_letter(b[i + 1]) && (i == 0 || !is_letter(b[i - 1]) && !is_digit(b[i - 1])) {
+                i += 1
+                while i < n && is_letter(b[i]) { i += 1 }
+                put(mut out, i, .Keyword)
+                continue
+            }
+            if c == '&' {
+                let k: u64 = i + 1
+                while k < n && (is_letter(b[k]) || is_digit(b[k]) || b[k] == '#') { k += 1 }
+                if k < n && b[k] == ';' { i = k + 1; put(mut out, i, .Constant); continue }
+            }
+            if c == '<' && i + 1 < n && (is_letter(b[i + 1]) || b[i + 1] == '/' || b[i + 1] == '!') {
+                i += 1
+                if b[i] == '/' || b[i] == '!' { i += 1 }
+                put(mut out, i, .Punctuation)
+                while i < n && b[i] != ' ' && b[i] != '>' && b[i] != '/' && b[i] != 9 { i += 1 }
+                put(mut out, i, .Keyword)
+                state = 2
+                continue
+            }
+            i += 1
+            put(mut out, i, .Plain)
+            continue
+        }
+        if c == '>' { i += 1; state = 0; put(mut out, i, .Punctuation); continue }
+        if c == '"' || c == 39 { i += 1; state = c; put(mut out, i, .StringLit); continue }
+        if c == ' ' || c == 9 { i += 1; put(mut out, i, .Space); continue }
+        if c == '=' || c == '/' { i += 1; put(mut out, i, .Punctuation); continue }
+        while i < n && b[i] != '=' && b[i] != '>' && b[i] != ' ' && b[i] != '/' && b[i] != 9 && b[i] != '"' && b[i] != 39 { i += 1 }
+        put(mut out, i, .Property)
+    }
+    out
+}

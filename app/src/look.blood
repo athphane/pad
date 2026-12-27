@@ -1,0 +1,66 @@
+/// Colours and sizes.
+namespace desk
+
+@derive(Copy)
+pub struct Look {
+    pub dark: bool
+    pub ground: ui.Color
+    pub raised: ui.Color
+    pub ink: ui.Color
+    pub quiet: ui.Color
+    pub line: ui.Color
+    pub accent: ui.Color
+    pub on_accent: ui.Color
+    pub select: ui.Color
+    pub error: ui.Color
+    /// The line that marks the limit.
+    pub limit: ui.Color
+    pub code: Inks
+}
+
+/// Colours for code, all readable on [[Look.raised]].
+@derive(Copy)
+pub struct Inks {
+    pub keyword: ui.Color
+    pub string: ui.Color
+    pub number: ui.Color
+    pub function: ui.Color
+    pub kind: ui.Color
+    pub name: ui.Color
+}
+
+pub fn Look.tone(l: Look, t: syntax.Tone) -> ui.Color {
+    match t {
+        .Keyword => l.code.keyword
+        .StringLit | .Addition => l.code.string
+        .Number | .Constant => l.code.number
+        .Function | .Info => l.code.function
+        .Type => l.code.kind
+        .Property | .Variable | .Parameter => l.code.name
+        .Comment => l.quiet
+        .Deletion => l.error
+        .Plain | .Space | .Operator | .Punctuation => l.ink
+    }
+}
+
+priv fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn Look.of(dark: bool) -> Look {
+    if dark {
+        Look { dark, ground: hex(0x141618), raised: hex(0x1f2325), ink: hex(0xe6e9ea), quiet: hex(0x98a2a7), line: hex(0x30373a), accent: hex(0x5cc7a9), on_accent: hex(0x0c1613), select: hex(0x1f4a3e), error: hex(0xff9d94), limit: hex(0x4a5458), code: Inks { keyword: hex(0xe39bd0), string: hex(0xa3cf8e), number: hex(0xeeb27a), function: hex(0x8fbdf5), kind: hex(0x74cfd0), name: hex(0xb9c3ea) } }
+    } else {
+        Look { dark, ground: hex(0xffffff), raised: hex(0xf2f4f4), ink: hex(0x16191b), quiet: hex(0x5d666b), line: hex(0xdce1e2), accent: hex(0x0b6e58), on_accent: hex(0xffffff), select: hex(0xcfe8e0), error: hex(0xb3261e), limit: hex(0xb9c2c5), code: Inks { keyword: hex(0x9a2f7f), string: hex(0x2b6a2f), number: hex(0x944700), function: hex(0x1d5fa8), kind: hex(0x0b6a74), name: hex(0x4a5480) } }
+    }
+}
+
+pub const BODY: f32 = 17.0
+pub const BODY_LINE: f32 = 28.0
+pub const MONO: f32 = 14.5
+pub const MONO_LINE: f32 = 23.0
+/// The list of notes on the right, which leaves the page at least [[PAGE_MIN]].
+pub const SIDE: f32 = 250.0
+pub const PAGE_MIN: f32 = 400.0
+/// Space beside the text on both sides.
+pub const MARGIN: f32 = 24.0
+/// Space inside a code panel, before its text.
+pub const INSET: f32 = 14.0

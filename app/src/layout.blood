@@ -1,0 +1,580 @@
+/// Turns one line, or one table, formula or diagram, into things to draw at fixed places.
+///
+/// Every piece of text remembers the bytes it shows, so that the caret, the selection and clicks
+/// can be placed on it.
+namespace desk
+
+pub struct Piece {
+    pub x: f32
+    /// The baseline, from the top of the layout.
+    pub base: f32
+    pub w: f32
+    pub text: str
+    pub size: f32
+    pub face: u8
+    pub color: ui.Color
+    pub from: u64
+    pub to: u64
+    /// Reads from right to left, so its first byte is at its right edge.
+    pub rtl: bool = false
+    /// How far to the right of `x` the text is drawn.
+    pub nudge: f32 = 0.0
+    /// Drawn as this picture instead of as text.
+    pub emoji: u32 = 0
+}
+
+@derive(Copy)
+pub struct Bar {
+    pub at: ui.Rect
+    pub fill: ui.Color
+    pub radius: f32 = 0.0
+    pub border: Option<ui.Color> = .None
+}
+
+/// One line as it wraps on screen.
+@derive(Copy)
+pub struct Row {
+    pub y: f32
+    pub h: f32
+    pub x: f32
+    pub from: u64
+    pub to: u64
+    pub first: u64
+    pub last: u64
+}
+
+@derive(Copy)
+pub enum HitKind { Tick, Link { at: u64 } }
+
+@derive(Copy)
+pub struct Hit { pub at: ui.Rect, pub kind: HitKind }
+
+@derive(Copy)
+pub enum InkKind { Line, Curve, Arc }
+
+/// An arc has its centre in `a`, its first and last angle in `c` and its radius in `b.x`.
+@derive(Copy)
+pub struct Ink {
+    pub kind: InkKind
+    pub a: ui.canvas.Pt
+    pub c: ui.canvas.Pt
+    pub b: ui.canvas.Pt
+    pub style: ui.canvas.StrokeStyle
+}
+
+@derive(Copy)
+pub struct Tri { pub a: ui.canvas.Pt, pub b: ui.canvas.Pt, pub c: ui.canvas.Pt, pub color: ui.Color, pub flags: u32 }
+
+pub struct Lay {
+    pub h: f32 = 0.0
+    pub pieces: Vec<Piece> = []
+    /// Text that the caret cannot land on.
+    pub marks: Vec<Piece> = []
+    pub rows: Vec<Row> = []
+    pub bars: Vec<Bar> = []
+    pub hits: Vec<Hit> = []
+    pub inks: Vec<Ink> = []
+    pub tris: Vec<Tri> = []
+    pub links: Vec<str> = []
+    /// Bytes of indentation before a list item. They are not drawn, but the caret can stand there.
+    pub indent: u64 = 0
+    /// How wide each of those bytes is.
+    pub indent_w: f32 = 0.0
+}
+
+/// Something to place on a line: a word with the spaces behind it, or a formula.
+priv struct Atom {
+    text: str
+    from: u64
+    to: u64
+    size: f32
+    face: u8
+    color: ui.Color
+    style: u16
+    link: u32 = 0
+    w: f32 = 0.0
+    /// A new row may start here.
+    brk: bool = false
+    math: Option<math.tex.MathBox> = .None
+    emoji: u32 = 0
+}
+
+/// How a run of plain text looks before any marks are applied.
+@derive(Copy)
+priv struct Base { size: f32 = BODY, bold: bool = false, mono: bool = false, color: ui.Color }
+
+priv fn face_of(b: Base, style: u16) -> u8 {
+    if b.mono || (style & CODE) != 0 { return ui.FACE_MONO }
+    let bold: bool = b.bold || (style & BOLD) != 0
+    if (style & ITALIC) != 0 { return if bold { FACE_BOLD_ITALIC } else { FACE_ITALIC } }
+    if bold { ui.FACE_BOLD } else { 0 }
+}
+
+/// Whether the interface font may lack this character. Symbols are left to the toolkit's own fallback.
+pub fn is_foreign(cp: u32) -> bool {
+    (cp >= 0x530 && cp < 0x1E00) || (cp >= 0x2E80 && cp < 0xE000) || (cp >= 0xF900 && cp < 0xFE00) || (cp >= 0xFE70 && cp < 0xFFF0) || (cp >= 0x20000 && cp < 0x40000)
+}
+/// Scripts that wrap between any two characters.
+priv fn is_wide(cp: u32) -> bool { (cp >= 0x2E80 && cp < 0xA000) || (cp >= 0xAC00 && cp < 0xD7B0) || (cp >= 0xFF00 && cp < 0xFFF0) || (cp >= 0x20000 && cp < 0x40000) }
+
+priv fn push_words(mut out: Vec<Atom>, line: str, from: u64, to: u64, base: Base, style: u16, link: u32, color: ui.Color) needs { Ruler } {
+    let size: f32 = if (style & CODE) != 0 && !base.mono { base.size * 0.88 } else { base.size }
+    let face: u8 = face_of(base, style)
+    let at: u64 = from
+    while at < to {
+        let i: u64 = at
+        let ended: bool = false
+        let foreign: Option<u32> = .None
+        let first: bool = true
+        let tab: bool = false
+        let picture = Emoji {}
+        while i < to {
+            let end: u64 = i + 1
+            while end < to && !line.is_char_boundary(end) { end += 1 }
+            let cp: u32 = scalar(line, i, end)
+            if cp == 9 { if first { tab = true; i = end; ended = true }; break }
+            if cp == 32 { i = end; ended = true; first = false; continue }
+            if ended { break }
+            let e: Emoji = emoji_at(line, i, to)
+            if e.glyph != 0 {
+                if first { picture = e }
+                break
+            }
+            let f: bool = is_foreign(cp)
+            if !first && (is_wide(cp) || f != (foreign is .Some(_))) { break }
+            if f { foreign = .Some(cp) }
+            first = false
+            i = end
+            if is_wide(cp) { ended = true; break }
+        }
+        if picture.glyph != 0 {
+            let brk: bool = out.len() == 0 || ends_open(out[out.len() - 1]) || out[out.len() - 1].emoji != 0
+            // Among code it takes the room of two characters, so that columns still line up.
+            let w: f32 = if face == ui.FACE_MONO { Ruler.width("00", size, face) } else { picture.wide * size }
+            out.push(Atom { w, text: "", from: at, to: picture.to, size, face, color, style, link, brk, emoji: picture.glyph })
+            at = picture.to
+            continue
+        }
+        let text: str = if tab { "" } else { line[at..i].clone() }
+        let own: u8 = if foreign is .Some(cp) { Ruler.face_for(cp) } else { face }
+        let brk: bool = out.len() == 0 || ends_open(out[out.len() - 1])
+        out.push(Atom { w: if tab { size * 2.0 } else { Ruler.width(text, size, own) }, text, from: at, to: i, size, face: own, color, style, link, brk })
+        at = i
+    }
+}
+
+priv fn ends_open(a: Atom) -> bool {
+    if a.math is .Some(_) || a.emoji != 0 { return false }
+    if a.text.is_empty() || a.text.ends_with(" ") { return true }
+    let i: u64 = a.text.len() - 1
+    while !a.text.is_char_boundary(i) { i -= 1 }
+    is_wide(scalar(a.text, i, a.text.len()))
+}
+
+priv fn scalar(s: str, from: u64, to: u64) -> u32 {
+    let b: [u8] = s
+    match to - from {
+        1 => b[from].to_u32()
+        2 => ((b[from] & 31).to_u32() << 6) | (b[from + 1] & 63).to_u32()
+        3 => ((b[from] & 15).to_u32() << 12) | ((b[from + 1] & 63).to_u32() << 6) | (b[from + 2] & 63).to_u32()
+        _ => ((b[from] & 7).to_u32() << 18) | ((b[from + 1] & 63).to_u32() << 12) | ((b[from + 2] & 63).to_u32() << 6) | (b[from + 3] & 63).to_u32()
+    }
+}
+
+/// The atoms of `line` from byte `from` on, with its marks shown only if `open`.
+priv fn inline_atoms(mut lay: Lay, line: str, from: u64, open: bool, base: Base, look: Look) -> Vec<Atom> needs { Ruler } {
+    let read: Inline = read_inline(line, from)
+    let first_link: u32 = lay.links.len().to_u32()
+    for l in read.links { lay.links.push(l.clone()) }
+    let out: Vec<Atom> = []
+    for s in read.spans {
+        let hidden: bool = (s.style & MARK) != 0
+        if hidden && !open { continue }
+        if (s.style & MATH) != 0 && !hidden && !open {
+            let source: str = line[s.from..s.to].clone()
+            if formula(source, base.size * 1.06, false) is .Some(box) {
+                let brk: bool = out.len() == 0 || ends_open(out[out.len() - 1])
+                out.push(Atom { text: "", from: s.from, to: s.to, size: base.size, face: FACE_MATH, color: base.color, style: s.style, w: box.width, brk, math: .Some(box) })
+                continue
+            }
+        }
+        let color: ui.Color = if hidden { look.quiet } else if (s.style & LINK) != 0 { look.accent } else if (s.style & STRIKE) != 0 { look.quiet } else { base.color }
+        push_words(mut out, line, s.from, s.to, base, s.style, first_link + s.link, color)
+    }
+    out
+}
+
+/// Cuts `atoms[i]` so that its first part fits in `room`, taking at least one character.
+priv fn cut_atom(mut atoms: Vec<Atom>, i: u64, room: f32) needs { Ruler } {
+    let a: Atom = atoms[i].clone()
+    let at: u64 = fit(a.text, a.size, a.face, room)
+    if at == 0 { at = 1; while at < a.text.len() && !a.text.is_char_boundary(at) { at += 1 } }
+    if at >= a.text.len() { return }
+    atoms[i] = Atom { text: a.text[..at].clone(), to: a.from + at, w: Ruler.width(a.text[..at].clone(), a.size, a.face), ..a.clone() }
+    atoms.insert(i + 1, Atom { text: a.text[at..].clone(), from: a.from + at, w: Ruler.width(a.text[at..].clone(), a.size, a.face), brk: true, ..a }) ?? ()
+}
+
+/// How many bytes of `text` fit in `room`.
+pub fn fit(text: str, size: f32, face: u8, room: f32) -> u64 needs { Ruler } {
+    let lo: u64 = 0
+    let hi: u64 = text.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi + 1) / 2
+        while mid < hi && !text.is_char_boundary(mid) { mid += 1 }
+        if Ruler.width(text[..mid].clone(), size, face) <= room { lo = mid } else {
+            hi = mid - 1
+            while hi > lo && !text.is_char_boundary(hi) { hi -= 1 }
+        }
+    }
+    lo
+}
+
+@derive(Copy)
+priv struct Frame { x: f32 = 0.0, y: f32 = 0.0, w: f32, line: f32 = BODY_LINE, from: u64, to: u64 }
+
+/// Which way a piece of text reads: 1 for left to right, 2 for right to left, 0 for either.
+priv fn way(text: str) -> u8 {
+    for c in text.chars() {
+        let cp: u32 = c
+        if (cp >= 0x590 && cp < 0x900) || (cp >= 0xFB1D && cp < 0xFE00) || (cp >= 0xFE70 && cp < 0xFF00) { return 2 }
+        if (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp >= 0xC0 && cp < 0x2000 || cp >= 0x2E80 { return 1 }
+    }
+    0
+}
+
+/// Whether a line reads from right to left: its first letter decides.
+priv fn reads_left(atoms: Vec<Atom>) -> bool {
+    for a in atoms {
+        let w: u8 = way(a.text)
+        if w != 0 { return w == 2 }
+    }
+    false
+}
+
+/// Where the atoms of one row go, and which way each reads. Words of one direction stay together,
+/// in their own reading order, and the line's direction decides the order of those groups.
+priv fn arrange(atoms: Vec<Atom>, i: u64, j: u64, f: Frame, left: bool) -> Vec<(f32, bool)> needs { Ruler } {
+    let ways: Vec<bool> = []
+    let total: f32 = 0.0
+    for k in i..j {
+        let w: u8 = way(atoms[k].text)
+        // Numbers and signs go with their neighbours when both read the same way.
+        if w == 0 {
+            let next: u8 = 0
+            for m in k + 1..j { next = way(atoms[m].text); if next != 0 { break } }
+            let before: bool = if ways.is_empty() { left } else { ways[ways.len() - 1] }
+            let after: bool = if next == 0 { left } else { next == 2 }
+            ways.push(if before == after { before } else { left })
+        } else { ways.push(w == 2) }
+        total += atoms[k].w
+    }
+    let n: u64 = j - i
+    let out: Vec<(f32, bool)> = [(0.0, w) for w in ways]
+    let x: f32 = if left && f.x == 0.0 { std.num.max(f.w - total, 0.0) } else { f.x }
+    let g: u64 = 0
+    // Groups in the order they are seen from the left.
+    let groups: Vec<(u64, u64)> = []
+    while g < n {
+        let h: u64 = g + 1
+        while h < n && ways[h] == ways[g] { h += 1 }
+        groups.push((g, h))
+        g = h
+    }
+    for q in 0..groups.len() {
+        let (from, to) = groups[if left { groups.len() - 1 - q } else { q }]
+        // The space behind a group belongs to the line, so it goes on the side the line goes on to.
+        let gap: f32 = if ways[from] == left { 0.0 } else { atoms[i + to - 1].w - ink_width(atoms[i + to - 1]) }
+        let shift: f32 = if left { gap } else { -gap }
+        for m in 0..to - from {
+            let k: u64 = if ways[from] { to - 1 - m } else { from + m }
+            out[k] = (x + shift, ways[k])
+            x += atoms[i + k].w
+        }
+    }
+    out
+}
+
+/// Places atoms in rows inside `f`. Returns where the next thing below goes.
+priv fn flow(mut lay: Lay, move given: Vec<Atom>, f: Frame, base: Base, look: Look) -> f32 needs { Ruler } {
+    let atoms: Vec<Atom> = move given
+    let y: f32 = f.y
+    let i: u64 = 0
+    let start: u64 = f.from
+    let left: bool = !base.mono && reads_left(atoms)
+    loop {
+        // Take whole words until one does not fit.
+        let j: u64 = i
+        let x: f32 = 0.0
+        while j < atoms.len() {
+            let k: u64 = j + 1
+            let w: f32 = ink_width(atoms[j])
+            let full: f32 = atoms[j].w
+            while k < atoms.len() && !atoms[k].brk { w = full + ink_width(atoms[k]); full += atoms[k].w; k += 1 }
+            if x + w > f.w + 0.5 {
+                if j > i { break }
+                // One word wider than the line: cut it.
+                let part: u64 = j
+                let left: f32 = f.w
+                while part + 1 < k && atoms[part].w <= left { left -= atoms[part].w; part += 1 }
+                if atoms[part].math is .Some(_) || atoms[part].emoji != 0 { j = std.num.max(part, j + 1); break }
+                let count: u64 = atoms.len()
+                if part > j && left < atoms[part].size { j = part; break }
+                cut_atom(mut atoms, part, left)
+                j = part + 1
+                if atoms.len() == count { j = std.num.max(j, i + 1) }
+                break
+            }
+            x += full
+            j = k
+        }
+        let last: bool = j >= atoms.len()
+        let up: f32 = 0.0
+        let down: f32 = 0.0
+        for k in i..j {
+            if atoms[k].math is .Some(m) { up = std.num.max(up, m.height + 3.0); down = std.num.max(down, m.depth + 3.0) }
+        }
+        let (asc, desc) = Ruler.reach(base.size, if base.mono { ui.FACE_MONO } else { 0 })
+        let lead: f32 = (f.line - asc - desc) / 2.0
+        up = std.num.max(up, asc + lead)
+        down = std.num.max(down, desc + lead)
+        let baseline: f32 = y + up
+        let first: u64 = lay.pieces.len()
+        let places: Vec<(f32, bool)> = arrange(atoms, i, j, f, left)
+        for k in i..j {
+            let a: Atom = atoms[k].clone()
+            let (px, rtl) = places[k - i]
+            decorate(mut lay, a, px, baseline, i < k && (atoms[k - 1].style & CODE) != 0, k + 1 < j && (atoms[k + 1].style & CODE) != 0, base, look)
+            if a.math is .Some(m) {
+                lay.pieces.push(Piece { x: px, base: baseline, w: a.w, text: "", size: a.size, face: a.face, color: a.color, from: a.from, to: a.to })
+                place_math(mut lay, m, px, baseline, a.color)
+            } else {
+                // A sign or number is drawn from the left, so its space would end up on the wrong side.
+                let nudge: f32 = if rtl && way(a.text) == 0 { a.w - ink_width(a) } else { 0.0 }
+                lay.pieces.push(Piece { x: px, nudge, base: baseline, w: a.w, text: a.text, size: a.size, face: a.face, color: a.color, from: a.from, to: a.to, rtl, emoji: a.emoji })
+            }
+        }
+        let end: u64 = if last { f.to } else { atoms[j].from }
+        lay.rows.push(Row { y, h: up + down, x: if left && f.x == 0.0 { f.w } else { f.x }, from: start, to: end, first, last: lay.pieces.len() })
+        start = end
+        y += up + down
+        i = j
+        if last { break }
+    }
+    y
+}
+
+/// A word's width without the spaces behind it, which may hang over the edge.
+priv fn ink_width(a: Atom) -> f32 needs { Ruler } {
+    if !a.text.ends_with(" ") { return a.w }
+    let n: u64 = a.text.len()
+    let b: [u8] = a.text
+    while n > 0 && b[n - 1] == ' ' { n -= 1 }
+    Ruler.width(a.text[..n].clone(), a.size, a.face)
+}
+
+/// The fills and lines that go with a styled word.
+priv fn decorate(mut lay: Lay, a: Atom, x: f32, base: f32, joined: bool, joins: bool, b: Base, look: Look) needs { Ruler } {
+    if (a.style & CODE) != 0 && !b.mono {
+        let left: f32 = if joined { 0.0 } else { 3.0 }
+        let right: f32 = if joins { 0.0 } else { 3.0 }
+        lay.bars.push(Bar { at: ui.Rect.new(x - left, base - a.size * 1.08, a.w + left + right, a.size * 1.5), fill: look.raised, radius: if joined || joins { 0.0 } else { 4.0 } })
+    }
+    let w: f32 = ink_width(a)
+    if (a.style & STRIKE) != 0 && (a.style & MARK) == 0 { lay.bars.push(Bar { at: ui.Rect.new(x, base - a.size * 0.3, a.w, 1.0), fill: a.color }) }
+    if (a.style & LINK) != 0 && (a.style & MARK) == 0 {
+        lay.bars.push(Bar { at: ui.Rect.new(x, base + 3.0, a.w, 1.0), fill: a.color.with_alpha(0.45) })
+        lay.hits.push(Hit { at: ui.Rect.new(x, base - a.size, w, a.size * 1.4), kind: .Link(a.link.to_u64()) })
+    }
+}
+
+// Lines
+
+pub struct LineSpec {
+    pub kind: LineKind
+    pub text: str
+    /// The caret or selection is on it, so show its marks.
+    pub open: bool
+    pub width: f32
+    /// How far text that reads from right to left goes, so that it starts at the limit line.
+    pub room: f32 = 1.0e9
+    /// Colours of a line of code.
+    pub tints: Vec<Tint> = []
+    /// The first or last line of its fenced block.
+    pub first: bool = false
+    pub last: bool = false
+}
+
+pub fn lay_line(s: LineSpec, look: Look) -> Lay needs { Ruler } {
+    let lay = Lay {}
+    let n: u64 = s.text.len()
+    let plain = Base { color: look.ink }
+    match s.kind {
+        .Text => {
+            let atoms: Vec<Atom> = inline_atoms(mut lay, s.text, 0, s.open, plain, look)
+            let w: f32 = if reads_left(atoms) { std.num.min(s.width, s.room) } else { s.width }
+            lay.h = flow(mut lay, move atoms, Frame { w, from: 0, to: n }, plain, look)
+        }
+        .Heading { level } => {
+            let size: f32 = match level { 1 => 27.0, 2 => 22.0, 3 => 19.0, _ => BODY }
+            let base = Base { size, bold: true, color: look.ink }
+            let atoms: Vec<Atom> = []
+            let body: u64 = std.num.min(level + 1, n)
+            if s.open { push_words(mut atoms, s.text, 0, body, base, MARK, 0, look.quiet) }
+            for a in move inline_atoms(mut lay, s.text, body, s.open, base, look) { atoms.push(move a) }
+            let top: f32 = if level <= 2 { 14.0 } else { 8.0 }
+            let w: f32 = if reads_left(atoms) { std.num.min(s.width, s.room) } else { s.width }
+            lay.h = flow(mut lay, move atoms, Frame { y: top, w, line: size * 1.38, from: 0, to: n }, base, look) + 4.0
+        }
+        .Rule => {
+            if s.open { return lay_line(LineSpec { kind: .Text, ..s.clone() }, look) }
+            lay.h = BODY_LINE
+            lay.bars.push(Bar { at: ui.Rect.new(0.0, BODY_LINE / 2.0, s.width, 1.0), fill: look.line })
+            lay.rows.push(Row { y: 0.0, h: BODY_LINE, x: 0.0, from: 0, to: n, first: 0, last: 0 })
+        }
+        .Item => lay_item(mut lay, s, look)
+        .Fence | .Code | .Table | .Formula => {
+            let panel: bool = s.kind is .Fence | .Code
+            let quiet: bool = s.kind is .Fence
+            let base = Base { size: MONO, mono: true, color: if quiet { look.quiet } else { look.ink } }
+            let atoms: Vec<Atom> = []
+            let y: f32 = if s.first { 6.0 } else { 0.0 }
+            if s.kind is .Fence && !s.open {
+                // Only the language is worth showing.
+                let from: u64 = 0
+                let b: [u8] = s.text
+                while from < n && (b[from] == ' ' || b[from] == '`' || b[from] == '~') { from += 1 }
+                push_words(mut atoms, s.text, from, n, Base { size: 13.0, color: look.quiet }, 0, 0, look.quiet)
+            } else {
+                let at: u64 = 0
+                for t in s.tints {
+                    push_words(mut atoms, s.text, at, t.to, base, 0, 0, look.tone(t.tone))
+                    at = t.to
+                }
+                push_words(mut atoms, s.text, at, n, base, 0, 0, base.color)
+            }
+            let inset: f32 = if panel { INSET } else { 0.0 }
+            let line: f32 = if s.last && s.first == false && !s.open && quiet { 12.0 } else { MONO_LINE }
+            lay.h = flow(mut lay, move atoms, Frame { x: inset, y, w: s.width - inset * 2.0, line, from: 0, to: n }, base, look) + if s.last { 6.0 } else { 0.0 }
+            if panel {
+                // Square where the next line of the block goes on, so the panel has no seams.
+                let r: f32 = 8.0
+                let all = ui.Rect.new(0.0, 0.0, s.width, lay.h)
+                let bars: Vec<Bar> = []
+                if s.first || s.last {
+                    bars.push(Bar { at: all, fill: look.raised, radius: r })
+                    if !(s.first && s.last) { bars.push(Bar { at: ui.Rect.new(0.0, if s.first { r } else { 0.0 }, s.width, lay.h - r), fill: look.raised }) }
+                } else {
+                    bars.push(Bar { at: all, fill: look.raised })
+                }
+                bars.append_copy(lay.bars)
+                lay.bars = move bars
+            }
+        }
+    }
+    lay
+}
+
+priv const INDENT: f32 = 11.0
+priv const BULLET: f32 = 22.0
+
+priv fn lay_item(mut lay: Lay, s: LineSpec, look: Look) needs { Ruler } {
+    let n: u64 = s.text.len()
+    let m: ListMark = list_mark(s.text)
+    let b: [u8] = s.text
+    let cols: f32 = 0.0
+    for i in 0..m.indent { cols += if b[i] == 9 { 4.0 } else { 1.0 } }
+    let left: f32 = cols * INDENT
+    lay.indent = m.indent
+    if m.indent > 0 { lay.indent_w = left / m.indent.to_f32() }
+    let done: bool = m.task == .Some(true)
+    let base = Base { color: if done || m.quote { look.quiet } else { look.ink } }
+    let marker: Vec<Atom> = []
+    let col: f32 = BULLET
+    if m.quote {
+        let depth: f32 = 0.0
+        for i in m.indent..m.len { if b[i] == '>' { depth += 1.0 } }
+        col = 18.0 * depth
+        if s.open { push_words(mut marker, s.text, m.indent, m.len, base, MARK, 0, look.quiet) }
+    } else if s.open || m.number is .Some(_) {
+        push_words(mut marker, s.text, m.indent, m.len, Base { color: look.quiet }, 0, 0, look.quiet)
+    }
+    let used: f32 = 0.0
+    for a in marker { used += a.w }
+    let body: f32 = left + std.num.max(col, used)
+    let from: u64 = m.len
+    let atoms: Vec<Atom> = inline_atoms(mut lay, s.text, from, s.open, base, look)
+    lay.h = flow(mut lay, move atoms, Frame { x: body, w: s.width - body, from: 0, to: n }, base, look)
+    let row: Row = lay.rows[0]
+    let (asc, desc) = Ruler.reach(BODY, 0)
+    let baseline: f32 = if lay.pieces.len() > row.first { lay.pieces[row.first].base } else { (BODY_LINE - asc - desc) / 2.0 + asc }
+    let x: f32 = left
+    let shown: Vec<Piece> = []
+    for a in marker {
+        shown.push(Piece { x, base: baseline, w: a.w, text: a.text.clone(), size: a.size, face: a.face, color: a.color, from: a.from, to: a.to, emoji: a.emoji })
+        x += a.w
+    }
+    if !s.open && !m.quote && m.number is .None {
+        if m.task is .Some(ticked) {
+            let box = ui.Rect.new(left, baseline - 13.0, 16.0, 16.0)
+            lay.bars.push(Bar { at: box, fill: if ticked { look.accent } else { look.ground }, radius: 4.0, border: .Some(if ticked { look.accent } else { look.quiet }) })
+            if ticked {
+                let pen = ui.canvas.StrokeStyle { width: 2.0, ink: look.on_accent, caps: ui.CAP_ROUND }
+                let bend = ui.canvas.Pt.new(box.x + 7.0, box.y + 11.0)
+                lay.inks.push(Ink { kind: .Line, a: ui.canvas.Pt.new(box.x + 4.0, box.y + 8.0), c: bend, b: bend, style: pen })
+                lay.inks.push(Ink { kind: .Line, a: bend, c: bend, b: ui.canvas.Pt.new(box.x + 12.0, box.y + 5.0), style: pen })
+            }
+            lay.hits.push(Hit { at: ui.Rect.new(box.x - 4.0, box.y - 4.0, 24.0, 24.0), kind: .Tick })
+        } else {
+            lay.bars.push(Bar { at: ui.Rect.new(left + 6.0, baseline - 8.0, 5.0, 5.0), fill: look.quiet, radius: 2.5 })
+        }
+    }
+    if m.quote {
+        let i: f32 = 0.0
+        while i * 18.0 < col { lay.bars.push(Bar { at: ui.Rect.new(left + i * 18.0, 0.0, 3.0, lay.h), fill: look.line }); i += 1.0 }
+    }
+    if shown.len() > 0 {
+        // The marker's pieces come first on the first row.
+        let k: u64 = shown.len()
+        shown.append_cloned(lay.pieces)
+        lay.pieces = move shown
+        for r in mut lay.rows { r.first += k; r.last += k }
+        lay.rows[0].first = 0
+        lay.rows[0].x = left
+    }
+}
+
+// Formulas
+
+/// A formula typeset at `size`, or nothing if it is not valid LaTeX.
+priv fn formula(source: str, size: f32, block: bool) -> Option<math.tex.MathBox> from {} needs { Ruler } {
+    if source.trim().is_empty() { return .None }
+    Ruler.typeset(source, if block { math.tex.LayoutOptions.display(size) } else { math.tex.LayoutOptions.inline(size) })
+}
+
+/// Draws a formula that starts at `x` with its baseline at `y`.
+priv fn place_math(mut lay: Lay, m: math.tex.MathBox, x: f32, y: f32, ink: ui.Color) needs { Ruler } {
+    for i in 0..m.items.len() {
+        let color: ui.Color = if m.item_color(i) is .Some(c) { ui.Color.srgb(c.r, c.g, c.b, c.a.to_f32() / 255.0) } else { ink }
+        match m.items[i] {
+            .Glyph { x: gx, y: gy, size, codepoint, glyph_id } => {
+                let _ = codepoint
+                let t: str = ""
+                std.text.push_scalar(mut t, 0xF0000 + glyph_id.to_u32())
+                lay.marks.push(Piece { x: x + gx, base: y - gy, w: size * 4.0, text: t, size, face: FACE_MATH, color, from: 0, to: 0 })
+            }
+            .Text { x: tx, y: ty, size, byte_off, byte_len } => {
+                if m.text_at(byte_off, byte_len) is .Some(t) {
+                    lay.marks.push(Piece { x: x + tx, base: y - ty, w: Ruler.width(t, size, 0), text: t, size, face: 0, color, from: 0, to: 0 })
+                }
+            }
+            .Rule { x: rx, y: ry, width, height } => {
+                let h: f32 = std.num.max(height, 1.0)
+                lay.bars.push(Bar { at: ui.Rect.new(x + rx, y - ry - h, width, h), fill: color })
+            }
+            .Line { x0, y0, x1, y1, thickness } => {
+                let a = ui.canvas.Pt.new(x + x0, y - y0)
+                lay.inks.push(Ink { kind: .Line, a, c: a, b: ui.canvas.Pt.new(x + x1, y - y1), style: ui.canvas.StrokeStyle { width: std.num.max(thickness, 1.0), ink: color } })
+            }
+        }
+    }
+}

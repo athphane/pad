@@ -1,0 +1,218 @@
+/// The threads that talk to the server. Each takes jobs from a channel and posts [[News]] back,
+/// then wakes the window.
+namespace desk
+
+@derive(std.Json, Eq, Show)
+pub struct Head {
+    pub id: str
+    pub version: u64
+    pub title: str
+    pub updated_ms: i64
+    /// Nothing from a server that knows no groups.
+    pub group: Option<str> = .None
+}
+
+pub enum Ask {
+    List
+    Note { id: str, call: Call }
+    Delete { id: str }
+    Restore { id: str }
+}
+
+pub struct Job { pub link: Link, pub ask: Ask }
+
+pub struct Prompt { pub link: Link, pub engine: str, pub text: str, pub run: u64 }
+
+/// Why a call got no useful answer.
+@derive(Eq, Show)
+pub enum Why {
+    /// The server cannot be reached.
+    Offline
+    /// The token is wrong.
+    Token
+    Said(str)
+}
+
+pub enum News {
+    Heads(Vec<Head>)
+    Pulled { id: str, note: Option<Remote> }
+    Saved { id: str, version: u64, groups: bool }
+    Refused { id: str, note: Remote }
+    Failed { id: Option<str>, why: Why }
+    Deleted { id: str }
+    Restored { id: str }
+    /// The live connection opened or closed.
+    Live { on: bool, why: Option<Why> }
+    Changed { id: str, version: u64 }
+    Answer { run: u64, text: str }
+    Answered { run: u64, why: Option<Why> }
+}
+
+@derive(std.Json) priv struct PushBody { base: u64, push: str, text: str, group: Option<str> }
+@derive(std.Json) priv struct PushDone { version: u64, group: Option<str> = .None }
+@derive(std.Json) priv struct AskBody { engine: str, prompt: str }
+@derive(std.Json) priv struct SaidText { text: str }
+@derive(std.Json) priv struct ServerError { message: str = "" }
+@derive(std.Json) priv struct ChangedNote { id: str, version: u64 }
+
+priv const IDLE_MS: u64 = 60_000
+
+/// What the threads share with the window: where news goes, and the socket that wakes it.
+priv fn post(news: std.sync.Channel<News>, wake: std.os.Fd, move n: News) needs { std.sys.Net } {
+    if !(news.send(move n) is .Ok(_)) { return }
+    // A full socket already holds a wakeup.
+    std.sys.Net.send(wake, "x") catch { std.sys.IoError { .. } => return }
+}
+
+priv fn why_of(e: http.ClientError) -> Why {
+    match e {
+        .Request { .. } => .Offline
+        .Response { status, body, .. } => {
+            if status == 401 { return .Token }
+            let said: ServerError = std.json.decode<ServerError>(std.text.from_utf8_lossy(body)) catch { std.json.Bad { .. } => ServerError {} }
+            .Said(if said.message.is_empty() { "The server answered with an error ($status)." } else { said.message })
+        }
+    }
+}
+
+/// The token has characters no header can carry.
+@derive(Copy)
+priv struct BadToken {}
+
+priv fn request(link: Link, method: http.Method, path: str) -> http.ClientRequest fails { BadToken } {
+    let r: http.ClientRequest = http.ClientRequest.new(method, "${link.base}/api/$path").with_bearer(link.token) catch { _ => fail BadToken {} }
+    r.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 30_000, idle_ms: 15_000 })
+}
+
+priv fn answer_job(job: Job) -> News needs { http.Client } fails { http.ClientError, BadToken } {
+    match job.ask {
+        .List => .Heads(http.Client.execute(request(job.link, .Get, "notes")?)?.filter_status_ok()?.json<Vec<Head>>()?)
+        .Note { id, call } => match call {
+            .Pull => {
+                let r: http.ClientResponse = http.Client.execute(request(job.link, .Get, "notes/$id")?)?
+                if r.status == 404 { return .Pulled { id: id.clone(), note: .None } }
+                .Pulled { id: id.clone(), note: .Some(r.filter_status_ok()?.json<Remote>()?) }
+            }
+            .Push { base, push, text, group } => {
+                let r: http.ClientResponse = http.Client.execute(request(job.link, .Put, "notes/$id")?.with_json(PushBody { base, push: push.clone(), text: text.clone(), group: group.clone() }))?
+                if r.status == 409 { return .Refused { id: id.clone(), note: r.json<Remote>()? } }
+                let done: PushDone = r.filter_status_ok()?.json<PushDone>()?
+                .Saved { id: id.clone(), version: done.version, groups: done.group is .Some(_) }
+            }
+        }
+        .Delete { id } => {
+            let _ = http.Client.execute(request(job.link, .Delete, "notes/$id")?)?.filter_status_ok()?
+            .Deleted(id.clone())
+        }
+        .Restore { id } => {
+            let _ = http.Client.execute(request(job.link, .Post, "notes/$id/restore")?)?.filter_status_ok()?
+            .Restored(id.clone())
+        }
+    }
+}
+
+/// Makes one call at a time until the channel closes.
+pub fn run_calls(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, wake: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        loop {
+            let job: Job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+            let id: Option<str> = match job.ask { .List => .None, .Note { id, .. } => .Some(id.clone()), .Delete { id } => .Some(id.clone()), .Restore { id } => .Some(id.clone()) }
+            let n: News = answer_job(job) catch {
+                BadToken { .. } => .Failed { id, why: .Token },
+                e => .Failed { id, why: why_of(e) },
+            }
+            post(news, wake, move n)
+        }
+    }
+}
+
+priv fn stream_config() -> http.StreamConfig { http.StreamConfig { allow_http: true, allow_private_ips: true } }
+
+priv fn watch(link: Link, news: std.sync.Channel<News>, wake: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { http.ClientError, BadToken }
+{
+    let req: http.ClientRequest = request(link, .Get, "events")?.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 0, idle_ms: IDLE_MS })
+    let s: http.HttpStream = http.HttpStream.open_with_cancel(req, stream_config(), stop)?
+    defer http.HttpStream.close(move s)
+    if !s.is_ok() {
+        post(news, wake, .Live { on: false, why: .Some(if s.status() == 401 { .Token } else { .Offline }) })
+        return
+    }
+    post(news, wake, .Live { on: true, why: .None })
+    let parser: http.SseParser = http.SseParser.new()
+    while s.next_sse_with_cancel(mut parser, stop)? is .Some(event) {
+        let c: ChangedNote = std.json.decode<ChangedNote>(event.data) catch { std.json.Bad { .. } => continue }
+        post(news, wake, .Changed { id: c.id, version: c.version })
+    }
+}
+
+/// Keeps the live connection open, and opens it again when it drops.
+pub fn run_live(links: std.sync.Channel<Link>, news: std.sync.Channel<News>, wake: std.os.Fd, stop: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    let link: Link = links.recv() catch { std.sync.ChannelClosed { .. } => return }
+    let wait_ms: u64 = 1_000
+    provide { http.DnsLookup, http.tls.Live } {
+        while !stop.is_cancelled() {
+            let began: u64 = std.sys.Clock.now()
+            watch(link, news, wake, stop) catch {
+                BadToken { .. } => post(news, wake, .Live { on: false, why: .Some(.Token) }),
+                e => post(news, wake, .Live { on: false, why: .Some(why_of(e)) }),
+            }
+            // A connection that held for a while failed anew, so start over with short waits.
+            if std.sys.Clock.now() - began > 30_000_000_000 { wait_ms = 1_000 }
+            if links.try_recv() is .Ok(next) { link = next; wait_ms = 1_000; continue }
+            if stop.wait_timeout(wait_ms * 1_000_000) { return }
+            wait_ms = std.num.min(wait_ms * 2, 15_000)
+        }
+    }
+}
+
+priv fn stream_answer(p: Prompt, news: std.sync.Channel<News>, wake: std.os.Fd, stop: std.tasks.CancelToken) -> Option<Why>
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { http.ClientError, BadToken }
+{
+    let req: http.ClientRequest = request(p.link, .Post, "ask")?.with_json(AskBody { engine: p.engine.clone(), prompt: p.text.clone() }).with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 30_000, total_ms: 0, idle_ms: IDLE_MS })
+    let s: http.HttpStream = http.HttpStream.open_with_cancel(req, stream_config(), stop)?
+    defer http.HttpStream.close(move s)
+    if !s.is_ok() {
+        if s.status() == 401 { return .Some(.Token) }
+        let body: str = s.read_all_text()?
+        let said: ServerError = std.json.decode<ServerError>(body) catch { std.json.Bad { .. } => ServerError {} }
+        return .Some(.Said(if said.message.is_empty() { "The server answered with an error (${s.status()})." } else { said.message }))
+    }
+    let parser: http.SseParser = http.SseParser.new()
+    while s.next_sse_with_cancel(mut parser, stop)? is .Some(event) {
+        let said: SaidText = std.json.decode<SaidText>(event.data) catch { std.json.Bad { .. } => SaidText { text: "" } }
+        if event.event == "text" { post(news, wake, .Answer { run: p.run, text: said.text.clone() }) }
+        if event.event == "done" { return .None }
+        if event.event == "error" { return .Some(.Said(said.text)) }
+    }
+    .Some(.Said("The answer stopped early."))
+}
+
+/// Cancels `source` once `stopped` reaches the run, and returns when the source is cancelled.
+priv fn watch_stop(run: u64, stopped: std.sync.Atomic<u64>, source: std.tasks.CancelSource) needs { std.tasks.Tasks } {
+    while !source.token().wait_timeout(50_000_000) {
+        if stopped.load(.Acquire) >= run { source.cancel() }
+    }
+}
+
+/// Runs prompts one at a time until the channel closes. Runs up to `stopped` are given up.
+pub fn run_prompts(prompts: std.sync.Channel<Prompt>, stopped: std.sync.Atomic<u64>, news: std.sync.Channel<News>, wake: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.tls.Live } {
+        loop {
+            let p: Prompt = prompts.recv() catch { std.sync.ChannelClosed { .. } => return }
+            let source = std.tasks.CancelSource.new()
+            let why: Option<Why> = .None
+            scope {
+                let watcher = fork { watch_stop(p.run, stopped, source) }
+                why = stream_answer(p, news, wake, source.token()) catch {
+                    BadToken { .. } => .Some(.Token),
+                    e => if source.is_cancelled() { .None } else { .Some(why_of(e)) },
+                }
+                source.cancel()
+                watcher.join_ok()
+            }
+            source.close()
+            post(news, wake, .Answered { run: p.run, why })
+        }
+    }
+}

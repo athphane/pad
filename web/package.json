@@ -1,0 +1,30 @@
+{
+  "name": "pad-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/merge": "^6.13.0",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.5",
+    "@lezer/common": "^1.5.7",
+    "@lezer/highlight": "^1.2.5",
+    "@lezer/markdown": "^1.8.3",
+    "katex": "^0.19.4",
+    "mermaid": "^13.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/katex": "^0.16.8",
+    "fast-check": "^5.0.1",
+    "typescript": "^7.1.2"
+  }
+}

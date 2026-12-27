@@ -1,0 +1,77 @@
+namespace desk
+
+/// The tone of the first `part` in a line of the block.
+priv fn tone_of(lang: str, text: str, part: str) -> syntax.Tone {
+    let lines: Vec<str> = [l.clone() for l in text.split("\n")]
+    let all: Vec<Vec<Tint>> = tint_lines(lang, lines)
+    for i in 0..lines.len() {
+        if (try lines[i].find(part)) is .Ok(at) {
+            for t in all[i] { if t.to > at { return t.tone } }
+            return .Plain
+        }
+    }
+    .Deletion
+}
+
+test "PHP is coloured" {
+    let code: str = "<?php\n#[Attr]\nfinal class User extends Model\n{\n    // who\n    public function name(string $$first): ?string\n    {\n        return $$this->title . strtoupper('it\\'s') . 12;\n    }\n    /* a\n       b */ const MAX = null;\n}"
+    assert tone_of("php", code, "<?php") == .Keyword && tone_of("php", code, "Attr") == .Type
+    assert tone_of("php", code, "final") == .Keyword && tone_of("php", code, "User") == .Type
+    assert tone_of("php", code, "// who") == .Comment && tone_of("php", code, "name(") == .Function
+    assert tone_of("php", code, "$$first") == .Variable && tone_of("php", code, "title") == .Property
+    assert tone_of("php", code, "strtoupper") == .Function && tone_of("php", code, "s')") == .StringLit
+    assert tone_of("php", code, "12") == .Number && tone_of("php", code, "b */") == .Comment
+    assert tone_of("php", code, "const") == .Keyword && tone_of("php", code, "null") == .Constant
+}
+
+test "other languages are coloured" {
+    assert tone_of("js", "const a = `x\ny $${b} z`\nlet c = 1", "y") == .StringLit && tone_of("typescript", "const a = 1", "const") == .Keyword
+    assert tone_of("python", "def f():\n    return 'a'  # why", "# why") == .Comment && tone_of("bash", "echo \"hi\" # x", "\"hi\"") == .StringLit
+    assert tone_of("sql", "SELECT id FROM users", "SELECT") == .Keyword && tone_of("rust", "fn main() {}", "fn") == .Keyword
+    assert tone_of("go", "func main() {\n\ts := `a\nb`\n}", "b`") == .StringLit && tone_of("go", "func main() {", "main") == .Function
+    assert tone_of("ruby", "def a\n  @b = :c # d", "@b") == .Variable && tone_of("ruby", "def a\n  @b = :c # d", "# d") == .Comment
+    assert tone_of("css", ".a:hover {\n  color: #fff;\n}", ".a") == .Type && tone_of("css", ".a:hover {\n  color: #fff;\n}", "color") == .Property
+    assert tone_of("css", ".a {\n  color: #fff;\n}", "#fff") == .Number && tone_of("env", "APP_KEY=\"x\"", "\"x\"") == .StringLit
+    assert tone_of("html", "<a href=\"x\">if</a>", "href") == .Property && tone_of("html", "<a href=\"x\">if</a>", "if") == .Plain
+    assert tone_of("html", "<script>\nconst a = 1\n</script>", "const") == .Keyword && tone_of("blade", "@if ($$a)\n{{ $$b }}", "@if") == .Keyword
+    assert tone_of("diff", "+a\n-b", "-b") == .Deletion && tone_of("nonsense", "if a", "if") == .Plain
+}
+
+test "the language is found on the fence" {
+    assert fence_lang("```php title=\"x\"") == "php" && fence_lang("~~~ {.JS}") == "js" && fence_lang("```") == "" && fence_lang("  ```ts{1,3}") == "ts"
+}
+
+test "tints cover odd text in order" {
+    let odd: Vec<str> = ["", "é\"日本", "'open", "\\", "\"\\", "/* é", "*/ x", "<", "<é a='日", "'>&amp;é", "{{ é", "$$é->é()", "@", "#", "#[", "`", "é`", "--[[", "]]", "1.é", ":: :a", "<!--", "-->", "{", "a: #", "}", "<?php é ?>", "<script>", "é", "</script>", "=begin", "=end"]
+    for lang in ["php", "go", "java", "cs", "ruby", "lua", "elixir", "haskell", "nix", "docker", "make", "ps1", "r", "perl", "css", "html", "blade", "js", "py", "sh", "json", "c", "sql", "toml", "diff", "swift", "kotlin", "rust"] {
+        let all: Vec<Vec<Tint>> = tint_lines(lang, odd)
+        assert all.len() == odd.len()
+        for i in 0..odd.len() {
+            let at: u64 = 0
+            for t in all[i] {
+                assert t.to > at && t.to <= odd[i].len() && odd[i].is_char_boundary(t.to)
+                at = t.to
+            }
+        }
+    }
+}
+
+test "settings from before the limit line still load" {
+    let s: Settings = std.json.decode<Settings>("{\"link\":{\"base\":\"http://a\",\"token\":\"b\"},\"engine\":\"codex\"}") catch { std.json.Bad { .. } => Settings { limit: 1 } }
+    assert s.limit == 80 && s.engine == "codex" && s.link is .Some(_)
+}
+
+test "the colour of a line follows the lines above it" {
+    provide { Ruler.Even } {
+        let look: Look = Look.of(false)
+        let e = Editor { width: 900.0, height: 300.0, limit: 400.0 }
+        e.open("```php\n/* a\nreturn 1;\n*/\n```")
+        e.refresh(look, false)
+        assert e.lays[e.placed[2].lay].pieces[0].color == look.quiet
+        e.open("```php\n// a\nreturn 1;\n*/\n```")
+        e.refresh(look, false)
+        assert e.lays[e.placed[2].lay].pieces[0].color == look.code.keyword
+        // Text uses the window, but diagrams and right-to-left text keep to the limit.
+        assert e.column() == 900.0 - MARGIN * 2.0 && e.room() == 400.0
+    }
+}

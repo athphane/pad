@@ -1,0 +1,81 @@
+namespace desk
+
+priv fn sample() -> App {
+    let a = App { dir: "data", settings: Settings {}, look: Look.of(false) }
+    for (id, text, group) in [("n1", "# Trip", "Travel"), ("n2", "Visa", "travel plans"), ("n3", "Milk", ""), ("n4", "", "Ghost"), ("n5", "Bags", "Travel")] {
+        a.notes.push(NoteSync { saved: Saved { id: id.clone(), text: text.clone(), base: text.clone(), group: group.clone(), base_group: group.clone() } })
+    }
+    a
+}
+
+test "the group panel offers what fits, and a new group when none has that name" {
+    let a: App = sample()
+    a.moving = "n3"
+    // A group is only there while a note in it has something in it.
+    assert a.group_names() == ["Travel", "travel plans"]
+    assert a.choices().len() == 2 && a.choices()[0].count == 2
+    a.query = "TRAVEL"
+    assert a.choices().len() == 2
+    a.query = " Home "
+    assert a.choices().len() == 1 && a.choices()[0].name == "Home"
+    a.moving = "n1"
+    a.query = ""
+    assert a.choices().len() == 2 && a.choices()[0].name == "travel plans" && a.choices()[1].name == ""
+    assert a.found("plans").len() == 1
+}
+
+test "renaming a group moves its notes, joins a group of that name, and can be undone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Ruler.Even } {
+        std.sys.Fs.make_dir_all("data/notes")?
+        let a: App = sample()
+        a.renaming = "travel plans"
+        a.settings.folded = ["travel plans"]
+        assert a.known_group(" TRAVEL ") == "Travel" && a.known_group("Travel Plans") == "Travel Plans"
+        a.regroup("Travel")
+        assert a.group_names() == ["Travel"] && a.settings.folded.is_empty()
+        assert a.notes[1].dirty(true) && !a.notes[1].dirty(false)
+        a.undelete()
+        assert a.group_names() == ["Travel", "travel plans"] && !a.notes[1].dirty(true)
+        a.renaming = "Travel"
+        a.regroup("")
+        assert a.notes[0].saved.group == "" && a.notes[4].saved.group == ""
+        assert load_notes("data")?.len() == 3
+    }
+}
+
+test "a page made in a group joins it when it becomes a note" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Ruler.Even } {
+        std.sys.Fs.make_dir_all("data/notes")?
+        let a: App = sample()
+        a.show(.None)
+        a.moving = a.id.clone()
+        a.into("Home")
+        assert a.group_of(a.id) == "Home" && a.notes.len() == 5
+        a.editor.doc.text = "Paint"
+        a.changed()
+        assert a.group_names() == ["Home", "Travel", "travel plans"]
+    }
+}
+
+test "a chosen theme stays, and switching back follows the desktop again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Ruler.Even } {
+        std.sys.Fs.make_dir_all("data/notes")?
+        let a: App = sample()
+        a.switch_theme()
+        assert a.look.dark && load_settings("data").theme == "dark"
+        a.desktop_asks(true)
+        a.desktop_asks(false)
+        assert a.look.dark
+        a.switch_theme()
+        assert !a.look.dark && load_settings("data").theme == ""
+        a.desktop_asks(true)
+        assert a.look.dark
+        // With `--theme` the desktop has no say until the button is used.
+        a.held = true
+        a.desktop_asks(false)
+        assert a.look.dark
+        a.switch_theme()
+        a.desktop_asks(true)
+        assert a.look.dark
+    }
+}

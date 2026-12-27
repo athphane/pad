@@ -1,0 +1,239 @@
+/// Notes: one JSON file per note, whole-text versions, and compare-and-swap pushes.
+///
+/// The server never merges. A push names the version it was written against, and a push against an
+/// old version is answered with the current note so the client can merge and push again.
+namespace pad
+
+/// How many recent push ids a note remembers, so a retried push is recognised.
+priv const PUSHES_KEPT: u64 = 64
+/// The least time between two history snapshots of one note (5 minutes).
+priv const SNAPSHOT_GAP_MS: i64 = 300_000
+priv const TITLE_MAX: u64 = 80
+priv const GROUP_MAX: u64 = 60
+/// The live topic every open client listens on.
+pub const NOTES_TOPIC: str = "notes"
+
+/// One accepted push.
+@derive(std.Json, Eq, Show)
+pub struct Push {
+    pub id: str
+    pub version: u64
+}
+
+/// One note as stored in `notes/<id>.json`.
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub id: str
+    pub version: u64
+    pub text: str
+    pub updated_ms: i64
+    pub deleted: bool
+    pub snapshot_ms: i64
+    pub pushes: Vec<Push>
+    /// The group it is in, or "". A group is only a name that notes share.
+    pub group: str = ""
+}
+
+/// What the note list shows.
+@derive(std.Json, Eq, Show)
+pub struct NoteHead {
+    pub id: str
+    pub version: u64
+    pub title: str
+    pub updated_ms: i64
+    pub group: str
+}
+
+/// The note id is not 8 to 40 characters of `a-z`, `0-9` and `-`.
+@derive(Copy, Eq, Show)
+pub struct BadId {}
+
+/// A note file that could not be read back. Startup stops here so that nothing overwrites it.
+@derive(Eq, Show)
+pub struct BadNoteFile {
+    pub path: str
+}
+
+/// The answer to a push.
+@derive(Eq, Show)
+pub enum Pushed {
+    /// The text is saved as `version`.
+    Accepted { version: u64 }
+    /// The note has moved on: merge with this one and push again.
+    Stale { note: Note }
+}
+
+pub service Notes {
+    /// Every note that is neither deleted nor blank, newest first.
+    fn list() -> Vec<NoteHead>;
+    fn read(id: str) -> Note fails { NotFound };
+    /// Saves `text` if `base` is still the current version. Pushing to a deleted note restores it.
+    /// `group` is left as it is when nothing is given, as by clients that know no groups.
+    fn push(id: str, base: u64, push_id: str, text: str, group: Option<str>) -> Pushed fails { BadId, std.sys.IoError };
+    /// Hides or restores a note. The file stays on disk.
+    fn set_deleted(id: str, deleted: bool) fails { NotFound, std.sys.IoError };
+}
+
+/// Ids become file names, so nothing outside this alphabet gets near a path.
+pub fn is_note_id(id: str) -> bool {
+    let bytes: [u8] = id
+    if bytes.len() < 8 || bytes.len() > 40 { return false }
+    for c in bytes {
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The first line with something in it, without its Markdown markers.
+pub fn title_of(text: str) -> str {
+    for line in text.lines() {
+        let bytes: [u8] = line
+        let from: u64 = 0
+        while from < bytes.len() && is_marker(bytes[from]) { from += 1 }
+        let title: str = line[from..].trim()
+        if title.starts_with("[ ] ") || title.starts_with("[x] ") { title = title[4..].trim() }
+        if title.is_empty() { continue }
+        if title.len() <= TITLE_MAX { return title }
+        return title[0..title.floor_char_boundary(TITLE_MAX)].clone()
+    }
+    ""
+}
+
+/// A group's name on one line, without spaces around it.
+pub fn clean_group(name: str) -> str {
+    let out: str = name.replace("\n", " ").replace("\r", " ").replace("\t", " ").trim()
+    if out.len() <= GROUP_MAX { out } else { out[..out.floor_char_boundary(GROUP_MAX)].trim() }
+}
+
+priv fn is_marker(c: u8) -> bool {
+    c == '#' || c == '>' || c == '*' || c == '-' || c == '+' || c == ' ' || c == '\t' || c == '`' || c == '$'
+}
+
+/// Whether the outgoing text of `note` is worth keeping before `next` replaces it.
+priv fn wants_snapshot(note: Note, next: str, now_ms: i64) -> bool {
+    if note.text.trim().is_empty() { return false }
+    now_ms - note.snapshot_ms >= SNAPSHOT_GAP_MS || next.len() < note.text.len() / 2
+}
+
+priv fn note_path(dir: str, id: str) -> str { "$dir/notes/$id.json" }
+
+priv fn save(dir: str, note: Note) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let json: str = std.json.encode(note)
+    std.sys.Fs.write_durable(note_path(dir, note.id), json, std.os.SyncMode.Stable)?
+}
+
+priv fn snapshot(dir: str, note: Note) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/history/${note.id}")?
+    std.sys.Fs.write_atomic("$dir/history/${note.id}/${note.version}.md", note.text)?
+}
+
+priv fn load_notes(dir: str) -> Map<str, Note> needs { std.sys.Fs } fails { std.sys.IoError, BadNoteFile } {
+    std.sys.Fs.make_dir_all("$dir/notes")?
+    let notes: Map<str, Note> = Map.new()
+    for entry in std.sys.Fs.list("$dir/notes")? {
+        if !entry.name.ends_with(".json") { continue }
+        let path: str = "$dir/notes/${entry.name}"
+        let text: str = std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => fail BadNoteFile { path },
+            std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: at },
+        }
+        let note: Note = std.json.decode<Note>(text) catch {
+            std.json.Bad { .. } => fail BadNoteFile { path },
+        }
+        notes.insert(note.id.clone(), move note)
+    }
+    notes
+}
+
+priv fn open_notes(dir: str) -> std.sync.Shared<std.sync.Mutex<Map<str, Note>>>
+    needs { std.sys.Fs } fails { std.sys.IoError, BadNoteFile }
+{
+    std.sync.Shared.new_mutex<Map<str, Note>>(load_notes(dir)?)
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// Notes under `dir`, held in memory and written through on every accepted push.
+pub layer Notes.Disk(dir: str): Notes needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, BadNoteFile } {
+    let state: std.sync.Shared<std.sync.Mutex<Map<str, Note>>> = open_notes(dir)?
+
+    fn list() -> Vec<NoteHead> {
+        let heads: Vec<NoteHead> = std.sync.Shared.with_mutex(state, { notes =>
+            let out: Vec<NoteHead> = []
+            for note in notes.values_view() {
+                if note.deleted || note.text.trim().is_empty() { continue }
+                out.push(NoteHead {
+                    id: note.id.clone(),
+                    version: note.version,
+                    title: title_of(note.text),
+                    updated_ms: note.updated_ms,
+                    group: note.group.clone(),
+                })
+            }
+            out
+        })
+        heads.sort_by { a, b => b.updated_ms.cmp(a.updated_ms) }
+        heads
+    }
+
+    fn read(id: str) -> Note fails { NotFound } {
+        std.sync.Shared.with_mutex(state, { notes => notes.lookup(id) }) ?? fail NotFound {}
+    }
+
+    fn push(id: str, base: u64, push_id: str, text: str, group: Option<str>) -> Pushed fails { BadId, std.sys.IoError } {
+        if !is_note_id(id) { fail BadId {} }
+        let now: i64 = now_ms()
+        let known: Option<Note> = std.sync.Shared.with_mutex(state, { notes => notes.lookup(id) })
+        let next: Note = match known {
+            .Some(note) => {
+                // A retry of a push that was saved but whose answer never arrived.
+                for p in note.pushes {
+                    if p.id == push_id { return .Accepted(p.version) }
+                }
+                let into: str = if group is .Some(g) { clean_group(g) } else { note.group.clone() }
+                let same: bool = note.text == text
+                if same && note.group == into && !note.deleted { return .Accepted(note.version) }
+                if note.version != base { return .Stale(note.clone()) }
+                let keep: bool = !same && wants_snapshot(note, text, now)
+                if keep { snapshot(dir, note)? }
+                let pushes: Vec<Push> = note.pushes.clone()
+                pushes.push(Push { id: push_id.clone(), version: base + 1 })
+                if pushes.len() > PUSHES_KEPT { pushes = pushes.slice(pushes.len() - PUSHES_KEPT, pushes.len()) }
+                Note {
+                    id: id.clone(),
+                    version: base + 1,
+                    text: text.clone(),
+                    // Moving a note to another group does not change what is in it.
+                    updated_ms: if same { note.updated_ms } else { now },
+                    deleted: false,
+                    snapshot_ms: if keep { now } else { note.snapshot_ms },
+                    pushes,
+                    group: into,
+                }
+            }
+            // A client can know a version this server lost, so count on from what it says.
+            .None => Note {
+                id: id.clone(),
+                version: std.num.min(base, 1_000_000_000) + 1,
+                text: text.clone(),
+                updated_ms: now,
+                deleted: false,
+                snapshot_ms: now,
+                pushes: [Push { id: push_id.clone(), version: std.num.min(base, 1_000_000_000) + 1 }],
+                group: if group is .Some(g) { clean_group(g) } else { "" },
+            }
+        }
+        save(dir, next)?
+        let version: u64 = next.version
+        std.sync.Shared.with_mutex(state, { mut notes => notes.insert(id.clone(), next.clone()) })
+        .Accepted(version)
+    }
+
+    fn set_deleted(id: str, deleted: bool) fails { NotFound, std.sys.IoError } {
+        let note: Note = std.sync.Shared.with_mutex(state, { notes => notes.lookup(id) }) ?? fail NotFound {}
+        note.deleted = deleted
+        save(dir, note)?
+        std.sync.Shared.with_mutex(state, { mut notes => notes.insert(id.clone(), note.clone()) })
+    }
+}

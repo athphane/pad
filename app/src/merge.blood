@@ -1,0 +1,182 @@
+/// Three-way merging of whole notes, by words.
+///
+/// Text that either side typed is always kept. Text that either side deleted is deleted.
+namespace desk
+
+/// Replaces the bytes `from..to` with `insert`.
+@derive(Eq, Show)
+pub struct Splice {
+    pub from: u64
+    pub to: u64
+    pub insert: str
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128
+}
+
+/// The start of every token, then the length of the text. A token is a word or a single other byte.
+priv fn token_starts(text: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < text.len() {
+        out.push(i)
+        i += 1
+        if is_word_byte(text[i - 1]) {
+            while i < text.len() && is_word_byte(text[i]) { i += 1 }
+        }
+    }
+    out.push(text.len())
+    out
+}
+
+priv fn token_eq(a: [u8], x: Vec<u64>, i: u64, b: [u8], y: Vec<u64>, j: u64) -> bool {
+    let n: u64 = x[i + 1] - x[i]
+    if n != y[j + 1] - y[j] { return false }
+    for k in 0..n { if a[x[i] + k] != b[y[j] + k] { return false } }
+    true
+}
+
+/// Past this many differing tokens the two texts are treated as a rewrite of the part that differs.
+priv const MAX_EDITS: u64 = 1200
+
+/// Myers' shortest edit script over the tokens `a0..a1` and `b0..b1`, as the pairs that match.
+priv fn matches(a: [u8], x: Vec<u64>, a0: u64, a1: u64, b: [u8], y: Vec<u64>, b0: u64, b1: u64) -> Vec<(u64, u64)> {
+    let n: i64 = (a1 - a0).to_i64()
+    let m: i64 = (b1 - b0).to_i64()
+    if n == 0 || m == 0 { return [] }
+    let most: u64 = std.num.min((n + m).to_u64(), MAX_EDITS)
+    let mid: i64 = most.to_i64() + 1
+    let far: Vec<i64> = [0i64 for _ in 0..2 * most + 3]
+    let trace: Vec<Vec<i64>> = []
+    let found: Option<u64> = .None
+    for d in 0..most + 1 {
+        let di: i64 = d.to_i64()
+        let k: i64 = -di
+        while k <= di {
+            let down: bool = k == -di || (k != di && far[(mid + k - 1).to_u64()] < far[(mid + k + 1).to_u64()])
+            let i: i64 = if down { far[(mid + k + 1).to_u64()] } else { far[(mid + k - 1).to_u64()] + 1 }
+            let j: i64 = i - k
+            while i < n && j < m && token_eq(a, x, a0 + i.to_u64(), b, y, b0 + j.to_u64()) { i += 1; j += 1 }
+            far[(mid + k).to_u64()] = i
+            if i >= n && j >= m { found = .Some(d); break }
+            k += 2
+        }
+        trace.push(far[(mid - di).to_u64()..(mid + di + 1).to_u64()].to_vec())
+        if found is .Some(_) { break }
+    }
+    let .Some(last) = found else { return [] }
+    // Walk back from the end. Row `d` of the trace holds diagonals -d to d.
+    let out: Vec<(u64, u64)> = []
+    let i: i64 = n
+    let j: i64 = m
+    let d: u64 = last
+    while d > 0 {
+        let di: i64 = d.to_i64()
+        let k: i64 = i - j
+        let prev: i64 = di - 1
+        let left: i64 = if k - 1 >= -prev && k - 1 <= prev { trace[d - 1][(k - 1 + prev).to_u64()] } else { -1 }
+        let right: i64 = if k + 1 >= -prev && k + 1 <= prev { trace[d - 1][(k + 1 + prev).to_u64()] } else { -1 }
+        let down: bool = k == -di || (k != di && left < right)
+        let from_i: i64 = if down { right } else { left }
+        let from_j: i64 = from_i - if down { k + 1 } else { k - 1 }
+        let start_i: i64 = if down { from_i } else { from_i + 1 }
+        while i > start_i { i -= 1; j -= 1; out.push((a0 + i.to_u64(), b0 + j.to_u64())) }
+        i = from_i
+        j = from_j
+        d -= 1
+    }
+    while i > 0 && j > 0 { i -= 1; j -= 1; out.push((a0 + i.to_u64(), b0 + j.to_u64())) }
+    out.reverse()
+    out
+}
+
+/// The edits that turn `from` into `to`, in order and aligned to whole words.
+pub fn splices(from: str, to: str) -> Vec<Splice> {
+    if from == to { return [] }
+    let x: Vec<u64> = token_starts(from)
+    let y: Vec<u64> = token_starts(to)
+    let head: u64 = 0
+    let a1: u64 = x.len() - 1
+    let b1: u64 = y.len() - 1
+    while head < a1 && head < b1 && token_eq(from, x, head, to, y, head) { head += 1 }
+    while a1 > head && b1 > head && token_eq(from, x, a1 - 1, to, y, b1 - 1) { a1 -= 1; b1 -= 1 }
+    let same: Vec<(u64, u64)> = matches(from, x, head, a1, to, y, head, b1)
+    same.push((a1, b1))
+    let out: Vec<Splice> = []
+    let i: u64 = head
+    let j: u64 = head
+    for pair in same {
+        if pair.0 > i || pair.1 > j {
+            let s = Splice { from: x[i], to: x[pair.0], insert: to[y[j]..y[pair.1]].clone() }
+            let n: u64 = out.len()
+            // Changed words with only a space between them are one change, which reads better when both sides rewrite.
+            if n > 0 && s.from == out[n - 1].to + 1 && from[out[n - 1].to..s.from] == " " {
+                out[n - 1].insert.push(" ")
+                out[n - 1].insert.push(s.insert)
+                out[n - 1].to = s.to
+            } else {
+                out.push(move s)
+            }
+        }
+        i = pair.0 + 1
+        j = pair.1 + 1
+    }
+    out
+}
+
+/// Where byte `at` ends up after `edits`, which are sorted and all relative to the same text.
+/// At an insertion it lands after the new text if `after`, else before it.
+pub fn moved(at: u64, edits: Vec<Splice>, after: bool) -> u64 {
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    for e in edits {
+        if e.from > at || (e.from == at && !after) { break }
+        if e.to > at { return e.from + grown - shrunk + if after { e.insert.len() } else { 0 } }
+        grown += e.insert.len()
+        shrunk += e.to - e.from
+    }
+    at + grown - shrunk
+}
+
+/// What to change in `mine` so that it also has everything that happened between `base` and `theirs`.
+pub fn incoming(base: str, mine: str, theirs: str) -> Vec<Splice> {
+    if mine == theirs || base == theirs { return [] }
+    if mine == base { return splices(mine, theirs) }
+    let local: Vec<Splice> = splices(base, mine)
+    let out: Vec<Splice> = []
+    for c in splices(base, theirs) {
+        // The same edit on two devices lands once.
+        if local.contains(c) { continue }
+        if !c.insert.is_empty() {
+            let at: u64 = moved(c.from, local, true)
+            out.push(Splice { from: at, to: at, insert: c.insert.clone() })
+        }
+        // Delete only what is still there, stepping over anything typed in between.
+        let at: u64 = c.from
+        for l in local {
+            if l.from >= c.to { break }
+            if l.from > at { push_cut(mut out, moved(at, local, true), l.from - at) }
+            at = std.num.max(at, l.to)
+        }
+        if at < c.to { push_cut(mut out, moved(at, local, true), c.to - at) }
+    }
+    out
+}
+
+priv fn push_cut(mut out: Vec<Splice>, from: u64, len: u64) {
+    out.push(Splice { from, to: from + len, insert: "" })
+}
+
+/// `text` with sorted `edits` made.
+pub fn spliced(text: str, edits: Vec<Splice>) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    for e in edits {
+        out.push(text[at..e.from])
+        out.push(e.insert)
+        at = e.to
+    }
+    out.push(text[at..])
+    out
+}

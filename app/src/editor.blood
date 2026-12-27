@@ -1,0 +1,482 @@
+/// The page on screen: which lines are laid out where, the caret, the selection and scrolling.
+namespace desk
+
+/// One line or block at its place on the page.
+@derive(Copy)
+pub struct Placed {
+    pub lay: u64
+    pub y: f32
+    /// The bytes of the note it covers.
+    pub from: u64
+    pub to: u64
+    /// Where the source given to its layout starts, which its byte positions count from.
+    pub base: u64
+    /// Drawn as a formula or diagram, so the caret goes to its start.
+    pub whole: bool
+}
+
+pub struct Editor {
+    pub doc: Doc = Doc {}
+    pub focused: bool = false
+    pub scroll: f32 = 0.0
+    pub width: f32 = 0.0
+    /// How far from the left of the text the limit line is, or 0 for no line.
+    pub limit: f32 = 0.0
+    pub height: f32 = 0.0
+    pub placed: Vec<Placed> = []
+    pub lays: Vec<Lay> = []
+    /// Mistakes in diagrams and formulas, with where to show them.
+    pub notes: Vec<(f32, str)> = []
+    pub caret: ui.Rect = ui.Rect.zero()
+    pub marked: Vec<ui.Rect> = []
+    pub total: f32 = 0.0
+    priv keys: Map<str, u64> = Map.new()
+    /// The colours of each block of code seen, by its language and text.
+    priv code: Map<str, Vec<Vec<Tint>>> = Map.new()
+    /// Diagrams and formulas that could not be drawn, with why.
+    priv wrong: Map<str, str> = Map.new()
+    /// Where the caret wants to be when moving up and down past shorter lines.
+    priv goal: Option<f32> = .None
+    /// What a drag extends from after a double or triple click.
+    priv hold: Sel = Sel {}
+    priv held: u32 = 0
+}
+
+/// Space above the first line and below the last.
+pub const TOP: f32 = 12.0
+priv const BOTTOM: f32 = 120.0
+
+pub fn Editor.open(mut e: Editor, text: str) {
+    e.doc = Doc.open(text)
+    e.scroll = 0.0
+    e.goal = .None
+    e.held = 0
+}
+
+pub fn Editor.column(e: Editor) -> f32 { std.num.max(e.width - MARGIN * 2.0, 80.0) }
+/// The column up to the limit line, for what should not spread over a wide window.
+pub fn Editor.room(e: Editor) -> f32 { if e.limit > 0.0 { std.num.min(e.column(), e.limit) } else { e.column() } }
+
+/// Drops everything laid out, for when the colours, width or fonts change.
+pub fn Editor.forget(mut e: Editor) {
+    e.lays.clear()
+    e.placed.clear()
+    e.keys.clear()
+    e.wrong.clear()
+    e.code.clear()
+}
+
+priv fn Editor.keep(mut e: Editor, key: str, move lay: Lay) -> u64 {
+    e.lays.push(move lay)
+    e.keys.insert(key.clone(), e.lays.len() - 1)
+    e.lays.len() - 1
+}
+
+/// Lays out what changed and finds the caret. Call after every change to the text, selection or size.
+pub fn Editor.refresh(mut e: Editor, look: Look, follow: bool) needs { Ruler } {
+    if e.width <= 0.0 { return }
+    if e.lays.len() > 400 && e.lays.len() > e.placed.len() * 4 { e.forget() }
+    let page: Page = read_page(e.doc.text)
+    let sel: Sel = e.doc.sel
+    let width: f32 = e.column()
+    let room: f32 = e.room()
+    if e.code.len() > 200 { e.code.clear() }
+    // The block of code that the lines being placed belong to: its first line, and its colours.
+    let code_first: u64 = 0
+    let code: Vec<Vec<Tint>> = []
+    e.placed.clear()
+    e.notes.clear()
+    let y: f32 = TOP
+    let i: u64 = 0
+    let next: u64 = 0
+    // The lines of a block that is being edited, which keep their own kind.
+    while i < page.lines.len() {
+        while next < page.blocks.len() && page.blocks[next].first < i { next += 1 }
+        if next < page.blocks.len() && page.blocks[next].first == i {
+            let b: Block = page.blocks[next]
+            let from: u64 = page.lines[b.first].from
+            let to: u64 = page.lines[b.last].to
+            let open: bool = e.focused && sel.from() <= to && sel.to() >= from
+            if !open {
+                let source: str = e.doc.text[b.from..b.to].clone()
+                let key: str = "${b.kind}\n$source"
+                let at: Option<u64> = e.keys.lookup(key)
+                if at is .None && !e.wrong.contains(key) {
+                    match lay_block(b.kind, source, if b.kind is .Table { width } else { room }, look) {
+                        .Ok(lay) => { at = .Some(e.keep(key, lay.clone())) }
+                        .Err(why) => { e.wrong.insert(key.clone(), why.clone()) }
+                    }
+                }
+                if at is .Some(lay) {
+                    e.placed.push(Placed { lay, y, from, to, base: b.from, whole: !(b.kind is .Table) })
+                    y += e.lays[lay].h
+                    i = b.last + 1
+                    continue
+                }
+                if e.wrong.lookup(key) is .Some(why) {
+                    e.notes.push((y, why))
+                    y += 24.0
+                }
+            }
+        }
+        let l: Line = page.lines[i]
+        let open: bool = e.focused && sel.from() <= l.to && sel.to() >= l.from
+        let fenced: bool = l.kind is .Fence | .Code
+        let first: bool = fenced && (i == 0 || !(page.lines[i - 1].kind is .Fence | .Code) || (l.kind is .Fence && closes_before(page, i)))
+        let last: bool = fenced && !first && (l.kind is .Fence || i + 1 == page.lines.len())
+        let text: str = e.doc.text[l.from..l.to].clone()
+        if first && l.kind is .Fence {
+            code_first = i + 1
+            code = e.colours(page, i)
+        }
+        let tints: Vec<Tint> = if l.kind is .Code && i >= code_first && i - code_first < code.len() { code[i - code_first].clone() } else { [] }
+        let key: str = "${l.kind} $open $first $last"
+        // What a line is coloured depends on the lines above it.
+        for t in tints { key.push(" ${t.to}${t.tone}") }
+        key.push("\n$text")
+        let lay: u64 = match e.keys.lookup(key) {
+            .Some(at) => at
+            .None => e.keep(key, lay_line(LineSpec { kind: l.kind, text, open, width, room, tints, first, last }, look))
+        }
+        e.placed.push(Placed { lay, y, from: l.from, to: l.to, base: l.from, whole: false })
+        y += e.lays[lay].h
+        i += 1
+    }
+    e.total = y + BOTTOM
+    e.caret = e.spot(sel.caret)
+    e.mark_selection()
+    if follow { e.show_caret() }
+    e.clamp()
+}
+
+/// The colours of the code below the fence line `i`, one entry for each line.
+priv fn Editor.colours(mut e: Editor, page: Page, i: u64) -> Vec<Vec<Tint>> {
+    let lang: str = fence_lang(e.doc.text[page.lines[i].from..page.lines[i].to])
+    let lines: Vec<str> = []
+    let k: u64 = i + 1
+    while k < page.lines.len() && page.lines[k].kind is .Code { lines.push(e.doc.text[page.lines[k].from..page.lines[k].to].clone()); k += 1 }
+    if lang.is_empty() || lines.is_empty() { return [] }
+    let key: str = "$lang\n${e.doc.text[page.lines[i + 1].from..page.lines[k - 1].to]}"
+    if e.code.lookup(key) is .Some(had) { return had }
+    let made: Vec<Vec<Tint>> = tint_lines(lang, lines)
+    e.code.insert(key, made.clone())
+    made
+}
+
+/// Whether the fence line `i` opens a block, given that the line before it is part of one.
+priv fn closes_before(p: Page, i: u64) -> bool {
+    let fences: u64 = 0
+    let k: u64 = i
+    while k > 0 && (p.lines[k - 1].kind is .Fence | .Code) { k -= 1; if p.lines[k].kind is .Fence { fences += 1 } }
+    fences % 2 == 0
+}
+
+pub fn Editor.clamp(mut e: Editor) {
+    e.scroll = std.num.max(std.num.min(e.scroll, e.total - e.height), 0.0)
+}
+
+priv fn Editor.show_caret(mut e: Editor) {
+    let top: f32 = e.caret.y - 24.0
+    let low: f32 = e.caret.y + e.caret.h + 40.0
+    if top < e.scroll { e.scroll = top }
+    if low > e.scroll + e.height { e.scroll = low - e.height }
+}
+
+/// The placed line or block that holds byte `at`.
+priv fn Editor.find(e: Editor, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = e.placed.len()
+    while lo + 1 < hi {
+        let mid: u64 = (lo + hi) / 2
+        if e.placed[mid].from <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The row of a layout that holds byte `at`, counted from the layout's own start.
+priv fn row_of(lay: Lay, at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..lay.rows.len() { if lay.rows[i].from <= at { found = i } }
+    found
+}
+
+/// Where byte `at` is drawn on a row.
+priv fn x_on(lay: Lay, row: Row, at: u64) -> f32 needs { Ruler } {
+    if at < lay.indent { return at.to_f32() * lay.indent_w }
+    let x: f32 = row.x
+    for k in row.first..row.last {
+        let p: Piece = lay.pieces[k].clone()
+        if at <= p.from { return if p.rtl { p.x + p.w } else { p.x } }
+        if at < p.to {
+            let n: u64 = at - p.from
+            let w: f32 = if p.text.len() != p.to - p.from || !p.text.is_char_boundary(n) { 0.0 } else { Ruler.width(p.text[..n].clone(), p.size, p.face) }
+            return if p.rtl { p.x + p.w - w } else { p.x + w }
+        }
+        x = if p.rtl { p.x } else { p.x + p.w }
+    }
+    x
+}
+
+/// The caret's rectangle at byte `at`, on the page.
+priv fn Editor.spot(e: Editor, at: u64) -> ui.Rect needs { Ruler } {
+    if e.placed.is_empty() { return ui.Rect.zero() }
+    let p: Placed = e.placed[e.find(at)]
+    let lay: view Lay = e.lays[p.lay]
+    if lay.rows.is_empty() { return ui.Rect.new(0.0, p.y, 2.0, BODY_LINE) }
+    let local: u64 = std.num.max(at, p.base) - p.base
+    let row: Row = lay.rows[row_of(lay, local)]
+    let h: f32 = std.num.min(row.h, 40.0) - 4.0
+    ui.Rect.new(x_on(lay, row, local), p.y + row.y + (row.h - h) / 2.0, 2.0, h)
+}
+
+/// Whether anything on a row reads from right to left.
+priv fn turns(lay: Lay, row: Row) -> bool {
+    for k in row.first..row.last { if lay.pieces[k].rtl { return true } }
+    false
+}
+
+/// Where a byte inside a piece is drawn.
+priv fn part_x(p: Piece, at: u64) -> f32 needs { Ruler } {
+    let n: u64 = at - p.from
+    let w: f32 = if at >= p.to { p.w } else if p.text.len() != p.to - p.from || !p.text.is_char_boundary(n) { 0.0 } else { Ruler.width(p.text[..n].clone(), p.size, p.face) }
+    if p.rtl { p.x + p.w - w } else { p.x + w }
+}
+
+priv fn Editor.mark_selection(mut e: Editor) needs { Ruler } {
+    e.marked.clear()
+    let sel: Sel = e.doc.sel
+    if sel.is_empty() { return }
+    let out: Vec<ui.Rect> = []
+    let i: u64 = e.find(sel.from())
+    while i < e.placed.len() && e.placed[i].from <= sel.to() {
+        let p: Placed = e.placed[i]
+        let lay: view Lay = e.lays[p.lay]
+        for row in lay.rows {
+            let from: u64 = p.base + row.from
+            let to: u64 = p.base + row.to
+            if to < sel.from() || from > sel.to() { continue }
+            if turns(lay, row) {
+                // The bytes of a selection need not be side by side here, so mark each word.
+                for k in row.first..row.last {
+                    let q: Piece = lay.pieces[k].clone()
+                    let c: u64 = std.num.max(sel.from(), p.base + q.from) - p.base
+                    let d: u64 = std.num.min(sel.to(), p.base + q.to) - std.num.min(p.base, sel.to())
+                    if c >= d { continue }
+                    let near: f32 = part_x(q, c)
+                    let far: f32 = part_x(q, d)
+                    out.push(ui.Rect.new(std.num.min(near, far), p.y + row.y, std.num.max(near - far, far - near), row.h))
+                }
+                continue
+            }
+            let a: f32 = x_on(lay, row, std.num.max(sel.from(), from) - p.base)
+            let b: f32 = if sel.to() < to { x_on(lay, row, sel.to() - p.base) } else { x_on(lay, row, row.to) }
+            // A line end inside the selection shows as a little extra width.
+            let more: f32 = if sel.to() > to && to == p.to { 6.0 } else { 0.0 }
+            if b + more > a { out.push(ui.Rect.new(a, p.y + row.y, b - a + more, row.h)) }
+        }
+        i += 1
+    }
+    e.marked = move out
+}
+
+/// The byte on a row that is nearest to `x`.
+priv fn byte_on(lay: Lay, row: Row, x: f32, more: bool) -> u64 needs { Ruler } {
+    if row.from == 0 && lay.indent > 0 && x < lay.indent.to_f32() * lay.indent_w { return (std.num.max(x, 0.0) / lay.indent_w + 0.5).to_u64() }
+    if row.last == row.first { return row.to }
+    let best: u64 = row.first
+    let least: f32 = 1.0e9
+    for k in row.first..row.last {
+        let p: view Piece = lay.pieces[k]
+        let away: f32 = std.num.max(p.x - x, x - p.x - p.w)
+        if away < least { least = away; best = k }
+    }
+    let p: Piece = lay.pieces[best].clone()
+    // How far into the piece, in the direction it reads.
+    let along: f32 = if p.rtl { p.x + p.w - x } else { x - p.x }
+    if along <= 0.0 { return p.from }
+    if along >= p.w {
+        // A wrapped row's last byte belongs to the next row, so stay before it.
+        if best + 1 < row.last { return p.to }
+        return if more { p.from + before(p.text, p.text.len()) } else { row.to }
+    }
+    if p.text.len() != p.to - p.from || p.text.is_empty() { return if along > p.w / 2.0 { p.to } else { p.from } }
+    let n: u64 = fit(p.text, p.size, p.face, along)
+    let next: u64 = behind(p.text, n)
+    let a: f32 = Ruler.width(p.text[..n].clone(), p.size, p.face)
+    let b: f32 = Ruler.width(p.text[..next].clone(), p.size, p.face)
+    p.from + if along > (a + b) / 2.0 { next } else { n }
+}
+
+/// The byte nearest to a point on the page.
+pub fn Editor.byte_at(e: Editor, x: f32, y: f32) -> u64 needs { Ruler } {
+    if e.placed.is_empty() { return 0 }
+    let i: u64 = 0
+    while i + 1 < e.placed.len() && e.placed[i + 1].y <= y { i += 1 }
+    let p: Placed = e.placed[i]
+    if i + 1 == e.placed.len() && y > p.y + e.lays[p.lay].h { return if y > p.y + e.lays[p.lay].h + BODY_LINE { e.doc.text.len() } else { e.byte_in(i, x, y) } }
+    e.byte_in(i, x, y)
+}
+
+priv fn Editor.byte_in(e: Editor, i: u64, x: f32, y: f32) -> u64 needs { Ruler } {
+    let p: Placed = e.placed[i]
+    let lay: view Lay = e.lays[p.lay]
+    if p.whole || lay.rows.is_empty() { return p.base }
+    // Table cells sit side by side, so weigh sideways distance too.
+    let best: u64 = 0
+    let least: f32 = 1.0e9
+    for r in 0..lay.rows.len() {
+        let row: Row = lay.rows[r]
+        let top: f32 = p.y + row.y
+        let dy: f32 = if y < top { top - y } else if y > top + row.h { y - top - row.h } else { 0.0 }
+        let dx: f32 = if x < row.x { row.x - x } else { 0.0 }
+        if dy * 100.0 + dx < least || (dy == 0.0 && dx == 0.0 && row.x > lay.rows[best].x) { least = dy * 100.0 + dx; best = r }
+    }
+    let row: Row = lay.rows[best]
+    p.base + byte_on(lay, row, x, best + 1 < lay.rows.len() && lay.rows[best + 1].from == row.to)
+}
+
+/// What a click at a point on the page would act on: a link's address or a task's line.
+pub enum Target { Nothing, Open(str), Tick { line: u64 } }
+
+pub fn Editor.target_at(e: Editor, x: f32, y: f32) -> Target {
+    for p in e.placed {
+        let lay: view Lay = e.lays[p.lay]
+        if y < p.y || y > p.y + lay.h { continue }
+        for h in lay.hits {
+            if !h.at.contains(x, y - p.y) { continue }
+            return match h.kind { .Tick => .Tick(p.from), .Link { at } => .Open(lay.links[at].clone()) }
+        }
+    }
+    .Nothing
+}
+
+// Moving
+
+priv fn Editor.go(mut e: Editor, at: u64, extend: bool) {
+    e.doc.sel = Sel { anchor: if extend { e.doc.sel.anchor } else { at }, caret: at }
+    e.goal = .None
+}
+
+/// Up and down by `rows`, keeping to the column the caret started from.
+priv fn Editor.step(mut e: Editor, down: bool, extend: bool, by: f32) needs { Ruler } {
+    let x: f32 = e.goal ?? e.caret.x
+    let i: u64 = e.find(e.doc.sel.caret)
+    let p: Placed = e.placed[i]
+    let to: u64 = if by > 0.0 {
+        e.byte_at(x, e.caret.y + e.caret.h / 2.0 + if down { by } else { -by })
+    } else {
+        let lay: view Lay = e.lays[p.lay]
+        let r: u64 = row_of(lay, e.doc.sel.caret - std.num.min(p.base, e.doc.sel.caret))
+        if down && r + 1 < lay.rows.len() { p.base + byte_on(lay, lay.rows[r + 1], x, r + 2 < lay.rows.len()) }
+        else if !down && r > 0 { p.base + byte_on(lay, lay.rows[r - 1], x, true) }
+        else if down { if i + 1 == e.placed.len() { e.doc.text.len() } else { e.enter_from(i + 1, x, true) } }
+        else if i == 0 { 0 } else { e.enter_from(i - 1, x, false) }
+    }
+    e.go(to, extend)
+    e.goal = .Some(x)
+}
+
+/// The byte to land on when moving into the line or block `i` from above or below.
+priv fn Editor.enter_from(e: Editor, i: u64, x: f32, above: bool) -> u64 needs { Ruler } {
+    let p: Placed = e.placed[i]
+    let lay: view Lay = e.lays[p.lay]
+    // A block opens up once the caret is in it, so step onto its first or last line.
+    if p.whole || p.to > line_end(e.doc.text, p.from) { return if above { p.from } else { line_start(e.doc.text, p.to) } }
+    if lay.rows.is_empty() { return p.from }
+    let r: u64 = if above { 0 } else { lay.rows.len() - 1 }
+    p.base + byte_on(lay, lay.rows[r], x, r + 1 < lay.rows.len())
+}
+
+/// What the app has to do after an event, besides redrawing.
+@derive(Copy, Eq, Show)
+pub enum After { Nothing, Changed, Moved, Copy, Cut, Paste, Pass }
+
+/// Handles a key. `Pass` means it was not for the editor.
+pub fn Editor.key(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, now_ns: u64) -> After needs { Ruler } {
+    let rev: u64 = e.doc.rev
+    let sel: Sel = e.doc.sel
+    let text: view str = e.doc.text
+    let word: bool = mods.cmd
+    if mods.opt || mods.ctrl { return .Pass }
+    match key {
+        .Left => {
+            let to: u64 = if !sel.is_empty() && !mods.shift && !word { sel.from() } else if word { word_before(text, sel.caret) } else { before(text, sel.caret) }
+            e.go(to, mods.shift)
+        }
+        .Right => {
+            let to: u64 = if !sel.is_empty() && !mods.shift && !word { sel.to() } else if word { word_behind(text, sel.caret) } else { behind(text, sel.caret) }
+            e.go(to, mods.shift)
+        }
+        .Up => e.step(false, mods.shift, 0.0)
+        .Down => e.step(true, mods.shift, 0.0)
+        .PageUp => e.step(false, mods.shift, e.height * 0.85)
+        .PageDown => e.step(true, mods.shift, e.height * 0.85)
+        .Home => e.go(if word { 0 } else { e.row_edge(false) }, mods.shift)
+        .End => e.go(if word { text.len() } else { e.row_edge(true) }, mods.shift)
+        .Enter => e.doc.enter(mods.shift, now_ns)
+        .Backspace => e.doc.erase(word, now_ns)
+        .Delete => e.doc.erase_ahead(word, now_ns)
+        .Tab => { if word { return .Pass }; e.doc.indent(mods.shift, now_ns) }
+        .Space => { if word { return .Pass }; e.type_text(" ", now_ns) }
+        .Char { ch } => {
+            if !mods.cmd { return .Pass }
+            // Letters arrive in either case depending on Shift.
+            let c: u32 = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+            if c == 'a' { e.doc.sel = Sel { anchor: 0, caret: text.len() } }
+            else if c == 'b' { e.doc.wrap("**", now_ns) }
+            else if c == 'i' { e.doc.wrap("*", now_ns) }
+            else if c == 'z' { let _ = if mods.shift { e.doc.redo() } else { e.doc.undo() } }
+            else if c == 'y' { let _ = e.doc.redo() }
+            else if c == 'c' { return if sel.is_empty() { .Nothing } else { .Copy } }
+            else if c == 'x' { return if sel.is_empty() { .Nothing } else { .Cut } }
+            else if c == 'v' { return .Paste }
+            else { return .Pass }
+        }
+        _ => return .Pass
+    }
+    if !(key is .Up | .Down | .PageUp | .PageDown) { e.goal = .None }
+    if e.doc.rev != rev { .Changed } else { .Moved }
+}
+
+/// The start or end of the row the caret is on.
+priv fn Editor.row_edge(e: Editor, end: bool) -> u64 {
+    let at: u64 = e.doc.sel.caret
+    let p: Placed = e.placed[e.find(at)]
+    let lay: view Lay = e.lays[p.lay]
+    if lay.rows.is_empty() || p.whole { return if end { line_end(e.doc.text, at) } else { line_start(e.doc.text, at) } }
+    let r: u64 = row_of(lay, at - p.base)
+    let row: Row = lay.rows[r]
+    if !end { return p.base + row.from }
+    if r + 1 < lay.rows.len() { before(e.doc.text, p.base + row.to) } else { p.base + row.to }
+}
+
+pub fn Editor.type_text(mut e: Editor, text: str, now_ns: u64) {
+    e.doc.put(text, .Typing, now_ns)
+    e.goal = .None
+}
+
+/// A press at a point on the page. Double clicks take a word and triple clicks a line.
+pub fn Editor.press(mut e: Editor, x: f32, y: f32, clicks: u32, extend: bool) needs { Ruler } {
+    let at: u64 = e.byte_at(x, y)
+    e.goal = .None
+    e.held = if clicks >= 3 { 3 } else { clicks }
+    e.doc.sel = if extend { Sel { anchor: e.doc.sel.anchor, caret: at } } else { e.reach_of(at) }
+    e.hold = if extend { Sel.at(e.doc.sel.anchor) } else { e.doc.sel }
+}
+
+priv fn Editor.reach_of(e: Editor, at: u64) -> Sel {
+    let text: view str = e.doc.text
+    if e.held == 3 { return Sel { anchor: line_start(text, at), caret: line_end(text, at) } }
+    if e.held < 2 { return Sel.at(at) }
+    let b: [u8] = text
+    let from: u64 = at
+    let to: u64 = at
+    while from > 0 && is_word_byte(b[from - 1]) { from -= 1 }
+    while to < b.len() && is_word_byte(b[to]) { to += 1 }
+    Sel { anchor: from, caret: to }
+}
+
+pub fn Editor.drag(mut e: Editor, x: f32, y: f32) needs { Ruler } {
+    let to: Sel = e.reach_of(e.byte_at(x, y))
+    e.doc.sel = if to.from() < e.hold.from() { Sel { anchor: e.hold.to(), caret: to.from() } } else { Sel { anchor: e.hold.from(), caret: std.num.max(to.to(), if e.held > 1 { e.hold.to() } else { 0 }) } }
+}

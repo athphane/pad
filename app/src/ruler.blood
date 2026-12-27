@@ -1,0 +1,203 @@
+/// Text measurement and fonts, behind a service so that layout can be tested without a window.
+namespace desk
+
+pub const FACE_ITALIC: u8 = 16
+pub const FACE_BOLD_ITALIC: u8 = 17
+/// STIX Two Math with every glyph also reachable at U+F0000 plus its number.
+pub const FACE_MATH: u8 = 18
+/// Faces from here on are found as other scripts turn up in a note.
+priv const FACE_FOUND: u8 = 20
+priv const FACE_LAST: u8 = 80
+
+pub service Ruler {
+    /// Takes the open window whose fonts are measured, and forgets widths taken at another scale.
+    fn attach(host: u64, scale: f32);
+    /// Marks the start of a drawing of the window.
+    fn frame();
+    /// The emoji the system's font has for these characters.
+    fn emoji(c: Cluster) -> Emoji from {};
+    /// The picture of an emoji, ready to draw.
+    fn picture(glyph: u32, size: f32) -> Option<Picture> from {};
+    fn width(text: str, size: f32, face: u8) -> f32 from {};
+    /// How far a face reaches above and below its baseline.
+    fn reach(size: f32, face: u8) -> (f32, f32) from {};
+    /// A face that has the character, for scripts the interface font may lack.
+    fn face_for(cp: u32) -> u8;
+    /// A formula laid out with the maths font, or nothing if it is not valid LaTeX.
+    fn typeset(source: str, options: math.tex.LayoutOptions) -> Option<math.tex.MathBox> from {};
+}
+
+priv struct Known {
+    host: u64 = 0
+    widths: Map<str, f32> = Map.new()
+    reaches: Map<u64, (f32, f32)> = Map.new()
+    faces: Map<u32, u8> = Map.new()
+    next: u8 = FACE_FOUND
+    scale: f32 = 1.0
+    /// Read when the first emoji turns up.
+    emoji: Option<EmojiFont> = .None
+    looked: bool = false
+    pictures: Map<u64, Drawn> = Map.new()
+    frames: u64 = 0
+}
+
+/// A picture the graphics card holds, and the last drawing that used it.
+@derive(Copy)
+priv struct Drawn { picture: Picture, seen: u64 }
+
+/// The toolkit holds 256 pictures.
+priv const MAX_PICTURES: u64 = 240
+
+priv const MAX_WIDTHS: u64 = 50_000
+
+priv fn open_known() -> std.sync.Shared<std.sync.Mutex<Known>> { std.sync.Shared.new_mutex<Known>(Known {}) }
+
+/// The file of the font that `pattern` picks, from Fontconfig.
+pub fn font_file(pattern: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("fc-match")
+    for a in ["-f", "%{file}", pattern.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    let path: str = out.stdout.trim()
+    if path.starts_with("/") { .Some(path) } else { .None }
+}
+
+/// Reads the maths font. Without it formulas still draw, with plainer brackets.
+priv fn load_math(path: str) -> Option<math.tex.MathFont> needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    (try math.tex.parse_font(data)).ok()
+}
+
+/// The system's emoji font, if it is one whose pictures can be read.
+priv fn load_emoji() -> Option<EmojiFont> needs { std.sys.Process, std.sys.Fs } {
+    let .Some(path) = font_file("emoji") else { return .None }
+    let data: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    read_emoji_font(move data)
+}
+
+pub layer Ruler.Window(math_font: str): Ruler needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+    let glyphs: Option<math.tex.MathFont> = load_math(math_font)
+    let known: std.sync.Shared<std.sync.Mutex<Known>> = open_known()
+
+    fn attach(host: u64, scale: f32) {
+        std.sync.Shared.with_mutex(known, { mut k =>
+            if k.host != host { k.faces.clear(); k.next = FACE_FOUND } else {
+                for d in k.pictures.values() { let _ = ui.WindowHost.release_image(host, d.picture.id.raw.to_u64()) }
+            }
+            k.pictures.clear()
+            k.host = host
+            k.scale = scale
+            k.widths.clear()
+            k.reaches.clear()
+        })
+    }
+
+    fn width(text: str, size: f32, face: u8) -> f32 {
+        if text.is_empty() { return 0.0 }
+        let key: str = "$face ${(size * 16.0).to_u64()} $text"
+        std.sync.Shared.with_mutex(known, { mut k =>
+            if k.widths.get_view_str(key) is .Some(w) { w.to_owned() } else {
+                let w: f32 = ui.WindowHost.measure_text(k.host, text, size, face.to_u64(), "")
+                if k.widths.len() > MAX_WIDTHS { k.widths.clear() }
+                k.widths.insert(key.clone(), w)
+                w
+            }
+        })
+    }
+
+    fn reach(size: f32, face: u8) -> (f32, f32) {
+        let key: u64 = (size * 16.0).to_u64() * 256 + face.to_u64()
+        std.sync.Shared.with_mutex(known, { mut k =>
+            if k.reaches.get_view(key) is .Some(r) { r.to_owned() } else {
+                let m: [f32; 4] = [size, size * 0.3, 0.0, 0.0]
+                let _ = ui.WindowHost.font_metrics(k.host, size, face.to_u64(), mut m)
+                k.reaches.insert(key, (m[0], m[1]))
+                (m[0], m[1])
+            }
+        })
+    }
+
+    fn face_for(cp: u32) -> u8 {
+        let block: u32 = cp >> 7
+        // Before there is a window there is nothing to register a font with.
+        let had: Option<u8> = std.sync.Shared.with_mutex(known, { k => if k.host == 0 { .Some(0) } else { k.faces.lookup(block) } })
+        if had is .Some(f) { return f }
+        let hex: str = ""
+        for i in 0..6 { hex.push_byte(std.enc.hex_digit_lower((cp.to_u64() >> (20 - i * 4)) & 15) & 127) }
+        let path: Option<str> = font_file("sans-serif:charset=$hex")
+        std.sync.Shared.with_mutex(known, { mut k =>
+            let face: u8 = 0
+            if path is .Some(p) && k.next < FACE_LAST && ui.WindowHost.font(k.host, k.next.to_u64(), p, 0) != 0 {
+                face = k.next
+                k.next += 1
+            }
+            k.faces.insert(block, face)
+            face
+        })
+    }
+
+    fn frame() { std.sync.Shared.with_mutex(known, { mut k => k.frames += 1 }) }
+
+    fn emoji(c: Cluster) -> Emoji {
+        if !std.sync.Shared.with_mutex(known, { k => k.looked }) {
+            let font: Option<EmojiFont> = load_emoji()
+            std.sync.Shared.with_mutex(known, { mut k => k.emoji = move font; k.looked = true })
+        }
+        std.sync.Shared.with_mutex(known, { k => if k.emoji is .Some(f) { f.find(c) } else { Emoji {} } })
+    }
+
+    fn picture(glyph: u32, size: f32) -> Option<Picture> {
+        std.sync.Shared.with_mutex(known, { mut k =>
+            let px: f32 = size * k.scale
+            let key: u64 = (glyph.to_u64() << 32) | (px * 16.0).to_u64()
+            let now: u64 = k.frames
+            if k.pictures.lookup(key) is .Some(d) {
+                k.pictures.insert(key, Drawn { seen: now, ..d })
+                return .Some(d.picture)
+            }
+            if k.host == 0 { return .None }
+            let .Some(f) = k.emoji else { return .None }
+            let .Some(made) = f.draw(glyph, px) else { return .None }
+            if k.pictures.len() >= MAX_PICTURES {
+                // Make room, but keep what this drawing already uses.
+                let old: Vec<u64> = []
+                for at in k.pictures.keys() {
+                    let .Some(d) = k.pictures.lookup(at) else { continue }
+                    if d.seen != now { old.push(at); let _ = ui.WindowHost.release_image(k.host, d.picture.id.raw.to_u64()) }
+                }
+                for at in old { let _ = k.pictures.remove(at) }
+                if old.is_empty() { return .None }
+            }
+            let id: u64 = ui.WindowHost.image(k.host, 0, made.0.pixels.view_of(), made.0.w.to_u64(), made.0.h.to_u64())
+            if id == 0 { return .None }
+            let picture = Picture { id: ui.ImageId { raw: id.to_u32() }, w: made.0.w.to_f32() / k.scale, h: made.0.h.to_f32() / k.scale, up: made.1 / k.scale, scale: k.scale }
+            k.pictures.insert(key, Drawn { picture, seen: now })
+            .Some(picture)
+        })
+    }
+
+    fn typeset(source: str, options: math.tex.LayoutOptions) -> Option<math.tex.MathBox> {
+        let .Some(font) = glyphs else { return .None }
+        (try math.tex.typeset_font(source, options, font)).ok()
+    }
+}
+
+/// Every character is half as wide as its size.
+pub layer Ruler.Even: Ruler {
+    fn attach(host: u64, scale: f32) { let _ = host; let _ = scale }
+    fn frame() {}
+    /// Has every emoji.
+    fn emoji(c: Cluster) -> Emoji { Emoji { glyph: 1, to: c.ends[c.ends.len() - 1].1, wide: 1.25 } }
+    fn picture(glyph: u32, size: f32) -> Option<Picture> { let _ = glyph; let _ = size; .None }
+    fn width(text: str, size: f32, face: u8) -> f32 {
+        let _ = face
+        let n: u64 = 0
+        for c in text.chars() { let _ = c; n += 1 }
+        n.to_f32() * size * 0.5
+    }
+    fn reach(size: f32, face: u8) -> (f32, f32) { let _ = face; (size, size * 0.3) }
+    fn face_for(cp: u32) -> u8 { let _ = cp; 0 }
+    fn typeset(source: str, options: math.tex.LayoutOptions) -> Option<math.tex.MathBox> {
+        (try math.tex.typeset(source, options)).ok()
+    }
+}

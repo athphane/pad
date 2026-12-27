@@ -1,0 +1,414 @@
+/// Reads Markdown for display in place: which lines are what, and which bytes of a line are bold,
+/// code, a link or a marker. It never changes the text.
+namespace desk
+
+pub const BOLD: u16 = 1
+pub const ITALIC: u16 = 2
+pub const CODE: u16 = 4
+pub const STRIKE: u16 = 8
+pub const LINK: u16 = 16
+/// A character that only marks up its neighbours. It is hidden while the caret is elsewhere.
+pub const MARK: u16 = 32
+pub const MATH: u16 = 64
+
+/// A run of bytes that look the same.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+    pub style: u16
+    /// For links, which of the line's links this belongs to.
+    pub link: u32 = 0
+}
+
+pub struct Inline {
+    pub spans: Vec<Span> = []
+    /// Addresses, only ones that are safe to open.
+    pub links: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Text
+    Heading { level: u64 }
+    Item
+    Rule
+    /// The first or last line of a fenced block.
+    Fence
+    Code
+    Table
+    Formula
+}
+
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub from: u64
+    pub to: u64
+    pub kind: LineKind
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind { Mermaid, Formula, Table }
+
+/// Several lines that are drawn as one thing while the caret is elsewhere.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    pub first: u64
+    pub last: u64
+    pub kind: BlockKind
+    /// The source inside the fence or the dollar signs.
+    pub from: u64
+    pub to: u64
+}
+
+pub struct Page {
+    pub lines: Vec<Line> = []
+    pub blocks: Vec<Block> = []
+}
+
+priv fn trimmed(s: str) -> str { s.trim() }
+
+/// The run of backticks or tildes that opens a fence, or 0.
+priv fn fence_len(line: str) -> (u8, u64) {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    if i >= b.len() || (b[i] != '`' && b[i] != '~') { return (0, 0) }
+    let c: u8 = b[i]
+    let from: u64 = i
+    while i < b.len() && b[i] == c { i += 1 }
+    if i - from < 3 { return (0, 0) }
+    // `a` ``` is inline code, not a fence.
+    if c == '`' && line[i..].contains("`") { return (0, 0) }
+    (c, i - from)
+}
+
+priv fn heading_level(line: str) -> u64 {
+    let b: [u8] = line
+    let n: u64 = 0
+    while n < b.len() && b[n] == '#' { n += 1 }
+    if n == 0 || n > 6 || (n < b.len() && b[n] != ' ') { return 0 }
+    n
+}
+
+priv fn is_rule(line: str) -> bool {
+    let t: str = trimmed(line)
+    let b: [u8] = t
+    if b.len() < 3 || (b[0] != '-' && b[0] != '*' && b[0] != '_') { return false }
+    let n: u64 = 0
+    for c in b { if c == b[0] { n += 1 } else if c != ' ' { return false } }
+    n >= 3
+}
+
+priv fn is_table_rule(line: str) -> bool {
+    if !line.contains("-") || !line.contains("|") { return false }
+    for c in line_bytes(line) { if c != '|' && c != '-' && c != ':' && c != ' ' { return false } }
+    true
+}
+
+priv fn line_bytes(line: str) -> [u8] from { line } { line }
+
+pub fn read_page(text: str) -> Page {
+    let page = Page {}
+    let at: u64 = 0
+    loop {
+        let end: u64 = line_end(text, at)
+        page.lines.push(Line { from: at, to: end, kind: .Text })
+        if end >= text.len() { break }
+        at = end + 1
+    }
+    let i: u64 = 0
+    let n: u64 = page.lines.len()
+    while i < n {
+        let from: u64 = page.lines[i].from
+        let to: u64 = page.lines[i].to
+        let line: str = text[from..to]
+        let (mark, len) = fence_len(line)
+        if len > 0 {
+            page.lines[i].kind = .Fence
+            let lang: str = trimmed(trimmed(line)[len..]).lower()
+            let j: u64 = i + 1
+            let closed: bool = false
+            while j < n {
+                let next: str = text[page.lines[j].from..page.lines[j].to]
+                let (m, l) = fence_len(next)
+                if m == mark && l >= len && trimmed(next).len() == l { page.lines[j].kind = .Fence; closed = true; break }
+                page.lines[j].kind = .Code
+                j += 1
+            }
+            if closed && lang == "mermaid" && j > i + 1 {
+                page.blocks.push(Block { first: i, last: j, kind: .Mermaid, from: page.lines[i + 1].from, to: page.lines[j - 1].to })
+            }
+            i = j + 1
+            continue
+        }
+        let t: str = trimmed(line)
+        if t.starts_with(r"$$") {
+            let skip: u64 = line.find(r"$$") ?? 0
+            if t.len() > 4 && t.ends_with(r"$$") {
+                page.lines[i].kind = .Formula
+                page.blocks.push(Block { first: i, last: i, kind: .Formula, from: from + skip + 2, to: from + skip + t.len() - 2 })
+                i += 1
+                continue
+            }
+            if t == r"$$" || !t[2..].contains(r"$$") {
+                let j: u64 = i + 1
+                while j < n && !trimmed(text[page.lines[j].from..page.lines[j].to]).ends_with(r"$$") { j += 1 }
+                if j < n {
+                    for k in i..j + 1 { page.lines[k].kind = .Formula }
+                    let close: u64 = page.lines[j].from + (text[page.lines[j].from..page.lines[j].to].rfind(r"$$") ?? 0)
+                    page.blocks.push(Block { first: i, last: j, kind: .Formula, from: from + skip + 2, to: close })
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        if line.contains("|") && i + 1 < n && is_table_rule(text[page.lines[i + 1].from..page.lines[i + 1].to])
+            && cells(line, 0).len() == cells(text[page.lines[i + 1].from..page.lines[i + 1].to], 0).len()
+        {
+            let j: u64 = i
+            while j < n && text[page.lines[j].from..page.lines[j].to].contains("|") { page.lines[j].kind = .Table; j += 1 }
+            page.blocks.push(Block { first: i, last: j - 1, kind: .Table, from, to: page.lines[j - 1].to })
+            i = j
+            continue
+        }
+        let level: u64 = heading_level(line)
+        if level > 0 { page.lines[i].kind = .Heading(level) }
+        else if is_rule(line) { page.lines[i].kind = .Rule }
+        else if list_mark(line).len > 0 { page.lines[i].kind = .Item }
+        i += 1
+    }
+    page
+}
+
+/// The byte ranges of a table row's cells, trimmed, offset by `base`.
+pub fn cells(row: str, base: u64) -> Vec<(u64, u64)> {
+    let b: [u8] = row
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let to: u64 = b.len()
+    while from < to && b[from] == ' ' { from += 1 }
+    while to > from && b[to - 1] == ' ' { to -= 1 }
+    if from < to && b[from] == '|' { from += 1 }
+    if to > from && b[to - 1] == '|' && !(to - from >= 2 && b[to - 2] == '\\') { to -= 1 }
+    let start: u64 = from
+    let i: u64 = from
+    while i <= to {
+        if i == to || (b[i] == '|' && !(i > start && b[i - 1] == '\\')) {
+            let f: u64 = start
+            let t: u64 = i
+            while f < t && b[f] == ' ' { f += 1 }
+            while t > f && b[t - 1] == ' ' { t -= 1 }
+            out.push((base + f, base + t))
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether an address may be opened from a note.
+pub fn safe_url(url: str) -> Option<str> {
+    let u: str = url.trim()
+    if u.starts_with("<") && u.ends_with(">") { u = u[1..u.len() - 1].clone() }
+    for c in line_bytes(u) { if c <= 32 || c == 127 { return .None } }
+    let low: str = u.lower()
+    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") { return .Some(u) }
+    if low.starts_with("www.") { return .Some("https://$u") }
+    .None
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == 9 || c == 10 }
+priv fn is_punct(c: u8) -> bool { c > 32 && c < 127 && !is_word_byte(c) }
+
+/// A run of `*`, `_` or `~` that may still open.
+@derive(Copy)
+priv struct Opener { at: u64, len: u64, c: u8, closes: bool }
+
+priv struct Marks { style: Vec<u16>, link: Vec<u32>, taken: Vec<bool>, links: Vec<str> }
+
+priv fn Marks.add(mut m: Marks, from: u64, to: u64, style: u16) { for i in from..to { m.style[i] |= style } }
+priv fn Marks.take(mut m: Marks, from: u64, to: u64) { for i in from..to { m.taken[i] = true } }
+
+/// Finds the styled parts of `line` from byte `from` on.
+pub fn read_inline(line: str, from: u64) -> Inline {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let m = Marks { style: [0u16 for _ in 0..n], link: [0u32 for _ in 0..n], taken: [false for _ in 0..n], links: [] }
+    let i: u64 = from
+    while i < n {
+        let c: u8 = b[i]
+        if c == '\\' && i + 1 < n && is_punct(b[i + 1]) {
+            m.add(i, i + 1, MARK)
+            m.take(i, i + 2)
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let run: u64 = i
+            while run < n && b[run] == '`' { run += 1 }
+            let len: u64 = run - i
+            let j: u64 = run
+            let close: Option<u64> = .None
+            while j < n {
+                if b[j] != '`' { j += 1; continue }
+                let k: u64 = j
+                while k < n && b[k] == '`' { k += 1 }
+                if k - j == len { close = .Some(j); break }
+                j = k
+            }
+            if close is .Some(end) {
+                m.add(i, end + len, CODE)
+                m.add(i, run, MARK)
+                m.add(end, end + len, MARK)
+                m.take(i, end + len)
+                i = end + len
+            } else {
+                m.take(i, run)
+                i = run
+            }
+            continue
+        }
+        if c == '$' && i + 2 < n && !is_space(b[i + 1]) && b[i + 1] != '$' {
+            // A price like $5 or "$5 and $6" stays text.
+            let j: u64 = i + 1
+            let end: Option<u64> = .None
+            while j < n && b[j] != '$' { j += if b[j] == '\\' { 2 } else { 1 } }
+            if j < n && b[j] == '$' && !is_space(b[j - 1]) && !(j + 1 < n && b[j + 1] >= '0' && b[j + 1] <= '9') { end = .Some(j) }
+            if end is .Some(e) {
+                m.add(i, e + 1, MATH)
+                m.add(i, i + 1, MARK)
+                m.add(e, e + 1, MARK)
+                m.take(i, e + 1)
+                i = e + 1
+                continue
+            }
+        }
+        if c == '[' && !(i > from && b[i - 1] == ']') {
+            if link_at(b, i, n) is .Some(l) {
+                let open: u64 = if i > from && b[i - 1] == '!' && !m.taken[i - 1] { i - 1 } else { i }
+                if safe_url(before_space(line[l.1 + 2..l.2])) is .Some(url) {
+                    m.links.push(url)
+                    m.add(i + 1, l.1, LINK)
+                    for k in i + 1..l.1 { m.link[k] = m.links.len().to_u32() - 1 }
+                    m.add(open, i + 1, MARK)
+                    m.add(l.1, l.2 + 1, MARK)
+                    m.take(open, i + 1)
+                    m.take(l.1, l.2 + 1)
+                    // The text of the link can hold other marks, so go on inside it.
+                }
+            }
+            i += 1
+            continue
+        }
+        if (c == 'h' || c == 'w') && !m.taken[i] && (m.style[i] & LINK) == 0 && (i == from || !is_word_byte(b[i - 1])) {
+            let rest: str = line[i..]
+            if rest.starts_with("https://") || rest.starts_with("http://") || rest.starts_with("www.") {
+                let j: u64 = i
+                while j < n && !is_space(b[j]) && b[j] != '<' && b[j] != '>' && b[j] != '"' && b[j] != '`' { j += 1 }
+                while j > i && is_trailing(b, i, j) { j -= 1 }
+                if safe_url(line[i..j]) is .Some(url) && j > i + 8 {
+                    m.links.push(url)
+                    m.add(i, j, LINK)
+                    for k in i..j { m.link[k] = m.links.len().to_u32() - 1 }
+                    m.take(i, j)
+                    if i > from && b[i - 1] == '<' && j < n && b[j] == '>' { m.add(i - 1, i, MARK); m.add(j, j + 1, MARK) }
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    emphasis(b, from, mut m)
+    let out = Inline { links: m.links.clone() }
+    let at: u64 = from
+    while at < n {
+        let end: u64 = at + 1
+        while end < n && m.style[end] == m.style[at] && m.link[end] == m.link[at] { end += 1 }
+        out.spans.push(Span { from: at, to: end, style: m.style[at], link: m.link[at] })
+        at = end
+    }
+    out
+}
+
+priv fn is_trailing(b: [u8], from: u64, to: u64) -> bool {
+    let c: u8 = b[to - 1]
+    if c == ')' {
+        let depth: i64 = 0
+        for k in from..to { if b[k] == '(' { depth += 1 } else if b[k] == ')' { depth -= 1 } }
+        return depth < 0
+    }
+    c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '*' || c == '_' || c == '~' || c == '\''
+}
+
+/// The brackets of `[text](address)` that opens at `at`: where it opens, where the text ends, and where the address ends.
+priv fn link_at(b: [u8], at: u64, n: u64) -> Option<(u64, u64, u64)> {
+    let depth: u64 = 0
+    let i: u64 = at
+    while i < n {
+        if b[i] == '\\' { i += 2; continue }
+        if b[i] == '[' { depth += 1 }
+        if b[i] == ']' { depth -= 1; if depth == 0 { break } }
+        i += 1
+    }
+    if i + 1 >= n || b[i + 1] != '(' || i == at + 1 { return .None }
+    let j: u64 = i + 2
+    let round: u64 = 0
+    while j < n {
+        if b[j] == '(' { round += 1 }
+        if b[j] == ')' { if round == 0 { return .Some((at, i, j)) }; round -= 1 }
+        j += 1
+    }
+    .None
+}
+
+/// Pairs up runs of `*`, `_` and `~`, the way CommonMark does.
+priv fn emphasis(b: [u8], from: u64, mut m: Marks) {
+    let n: u64 = b.len()
+    let open: Vec<Opener> = []
+    let i: u64 = from
+    while i < n {
+        let c: u8 = b[i]
+        if m.taken[i] || (c != '*' && c != '_' && c != '~') { i += 1; continue }
+        let end: u64 = i
+        while end < n && b[end] == c && !m.taken[end] { end += 1 }
+        let left: u8 = if i == from { ' ' } else { b[i - 1] }
+        let right: u8 = if end == n { ' ' } else { b[end] }
+        let opens: bool = !is_space(right) && (!is_punct(right) || is_space(left) || is_punct(left))
+        let closes: bool = !is_space(left) && (!is_punct(left) || is_space(right) || is_punct(right))
+        // Underscores inside a word are part of it, as in snake_case.
+        if c == '_' {
+            let o: bool = opens && (!closes || is_punct(left))
+            closes = closes && (!opens || is_punct(right))
+            opens = o
+        }
+        let at: u64 = i
+        let len: u64 = end - i
+        i = end
+        if c == '~' && len > 2 { continue }
+        if closes {
+            let k: u64 = open.len()
+            while k > 0 && len > 0 {
+                k -= 1
+                let o: Opener = open[k]
+                if o.c != c || (c == '~' && o.len != len) || ((o.closes || opens) && c != '~' && (o.len + len) % 3 == 0 && !(o.len % 3 == 0 && len % 3 == 0)) { continue }
+                let used: u64 = if c == '~' { len } else if o.len >= 2 && len >= 2 { 2 } else { 1 }
+                m.add(o.at + o.len, at, if c == '~' { STRIKE } else if used == 2 { BOLD } else { ITALIC })
+                m.add(o.at + o.len - used, o.at + o.len, MARK)
+                m.add(at, at + used, MARK)
+                at += used
+                len -= used
+                open.truncate(k)
+                if o.len > used {
+                    open.push(Opener { len: o.len - used, ..o })
+                    k += 1
+                }
+            }
+        }
+        if opens && len > 0 { open.push(Opener { at, len, c, closes }) }
+    }
+}
+
+/// The part of an address before its optional title.
+priv fn before_space(s: str) -> str { s[..s.find(" ") ?? s.len()].clone() }

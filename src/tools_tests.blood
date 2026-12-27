@@ -1,0 +1,53 @@
+namespace pad
+
+priv fn rpc(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":$params}" }
+
+priv fn call(tool: str, args: str) -> str needs { Notes, http.SseHub, std.sys.Random } fails { mcp.Error } {
+    answer_mcp(rpc("tools/call", "{\"name\":\"$tool\",\"arguments\":$args}"))? ?? ""
+}
+
+test "an agent can shake hands, list the tools and be ignored when it only notifies" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.SseHub.None, Notes.Disk("data") } {
+        let hello = answer_mcp(rpc("initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}"))? ?? ""
+        assert hello.contains("\"id\":7") && hello.contains("\"2025-06-18\"")
+        assert answer_mcp("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")? is .None
+        let tools = answer_mcp(rpc("tools/list", "{}"))? ?? ""
+        assert tools.contains("edit_note") && tools.contains("search_notes")
+    }
+}
+
+test "create, append, edit, search and read go through the tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, http.SseHub.None, Notes.Disk("data") } {
+        let _ = Notes.push("aaaaaaaa", 0, "p", "# Plan\nbuy milk", .None)?
+        assert call("append_to_note", "{\"id\":\"aaaaaaaa\",\"text\":\"Eggs\"}")?.contains("Added")
+        assert Notes.read("aaaaaaaa")?.text == "# Plan\nbuy milk\n\nEggs"
+        assert call("edit_note", "{\"id\":\"aaaaaaaa\",\"old_text\":\"milk\",\"new_text\":\"tea\"}")?.contains("Edited")
+        assert Notes.read("aaaaaaaa")?.text == "# Plan\nbuy tea\n\nEggs"
+        assert call("search_notes", "{\"query\":\"EGG\"}")?.contains("aaaaaaaa  Eggs")
+        assert call("create_note", "{\"text\":\"fresh\"}")?.contains("Created")
+        assert Notes.list().len() == 2
+    }
+}
+
+test "tool mistakes come back as tool errors and change nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.SseHub.None, Notes.Disk("data") } {
+        let _ = Notes.push("aaaaaaaa", 0, "p", "one one", .None)?
+        assert call("edit_note", "{\"id\":\"aaaaaaaa\",\"old_text\":\"one\",\"new_text\":\"x\"}")?.contains("more than once")
+        assert call("edit_note", "{\"id\":\"aaaaaaaa\",\"old_text\":\"two\",\"new_text\":\"x\"}")?.contains("not in the note")
+        assert call("read_note", "{\"id\":\"zzzzzzzz\"}")?.contains("no note")
+        assert call("read_note", "{\"wrong\":1}")?.contains("\"isError\":true")
+        assert answer_mcp("not json")? is .Some(reply) && reply.contains("-32700")
+        assert Notes.read("aaaaaaaa")?.version == 1
+    }
+}
+
+test "an agent can put notes in groups" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, http.SseHub.None, Notes.Disk("data") } {
+        assert call("create_note", "{\"text\":\"# Plan\",\"group\":\"Work\"}")?.contains("Created")
+        let id: str = Notes.list()[0].id.clone()
+        assert call("list_notes", "{}")?.contains("[Work] Plan")
+        assert call("append_to_note", "{\"id\":\"$id\",\"text\":\"more\"}")?.contains("Added") && Notes.read(id)?.group == "Work"
+        assert call("move_note", "{\"id\":\"$id\",\"group\":\"Home\"}")?.contains("Home") && Notes.read(id)?.group == "Home"
+        assert call("move_note", "{\"id\":\"$id\",\"group\":\"\"}")?.contains("no group") && Notes.read(id)?.group == ""
+    }
+}

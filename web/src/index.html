@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#141618" media="(prefers-color-scheme: dark)">
+<title>pad</title>
+<link rel="manifest" href="/app.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/%CSS%">
+<script type="module" src="/%JS%"></script>
+</head>
+<body>
+<header>
+  <p id="status" role="status"></p>
+  <nav aria-label="Pad">
+    <button id="open-notes" title="Ctrl+K">Notes</button>
+    <button id="open-ask" title="Ctrl+J">Ask</button>
+    <button id="open-new" title="Alt+N">New</button>
+  </nav>
+</header>
+<main>
+  <h1 class="sr">Note</h1>
+  <div id="editor"></div>
+  <section id="recent" aria-label="Recent notes" hidden><ul id="recent-list"></ul></section>
+</main>
+
+<div id="working" role="status" hidden><span>Writing…</span><button id="stop">Stop</button></div>
+
+<dialog id="notes" aria-label="Notes">
+  <input id="notes-filter" type="search" placeholder="Find a note" aria-label="Find a note" autocomplete="off">
+  <ul id="notes-list"></ul>
+  <p id="notes-empty" hidden></p>
+</dialog>
+
+<dialog id="ask" aria-labelledby="ask-label">
+  <form id="ask-form">
+    <label id="ask-label" for="ask-text">What should be written at the cursor?</label>
+    <textarea id="ask-text" rows="3" placeholder="Plan the move, one section per week"></textarea>
+    <div class="row">
+      <select id="ask-engine" aria-label="Written by"><option value="claude">Claude</option><option value="codex">Codex</option></select>
+      <button type="button" id="ask-cancel">Cancel</button>
+      <button class="primary">Write</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="login" aria-labelledby="login-label">
+  <form id="login-form">
+    <label id="login-label" for="login-token">Token</label>
+    <input id="login-token" type="password" autocomplete="current-password" required>
+    <p class="hint">The server prints a sign-in link when it starts. The token is the part after #.</p>
+    <p id="login-error" role="alert"></p>
+    <div class="row"><button class="primary">Sign in</button></div>
+  </form>
+</dialog>
+</body>
+</html>

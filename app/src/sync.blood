@@ -1,0 +1,133 @@
+/// One note's sync, in the order git would do it: fetch, merge, then push.
+///
+/// This is only the decisions. The app sends the [[Call]] that [[NoteSync.next]] asks for and hands
+/// back the answer, so nothing here waits for the network.
+namespace desk
+
+/// A push whose answer has not arrived. It is retried exactly as it was sent.
+@derive(std.Json, Eq, Show)
+pub struct Pending {
+    pub id: str
+    pub base: u64
+    pub text: str
+    /// Nothing if the server was not told of a group.
+    pub group: Option<str> = .None
+}
+
+/// What this device keeps on disk for a note.
+@derive(std.Json, Eq, Show)
+pub struct Saved {
+    pub id: str
+    /// The server version that `base` is, or 0 if the server has never seen this note.
+    pub version: u64 = 0
+    /// The last text the server and this device agreed on.
+    pub base: str = ""
+    pub text: str = ""
+    /// The group the note is in, or "", and the one both sides last agreed on.
+    pub group: str = ""
+    pub base_group: str = ""
+    pub updated_ms: i64 = 0
+    pub pending: Option<Pending> = .None
+}
+
+pub struct NoteSync {
+    pub saved: Saved
+    /// The server may have something newer.
+    pub stale: bool = false
+    /// A call is out and its answer has not come back.
+    pub busy: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Remote {
+    pub id: str
+    pub version: u64
+    pub text: str
+    pub deleted: bool = false
+    /// Nothing from a server that knows no groups.
+    pub group: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum Call {
+    Pull
+    Push { base: u64, push: str, text: str, group: Option<str> }
+}
+
+/// Whether there is something to send. `groups` says whether the server can take a group.
+pub fn NoteSync.dirty(n: NoteSync, groups: bool) -> bool { n.saved.pending is .Some(_) || n.saved.text != n.saved.base || (groups && n.saved.group != n.saved.base_group) }
+
+/// The next thing to ask the server, or nothing when both sides agree. The caller saves the note
+/// before sending, so that a push that is cut off can be recognised after a restart.
+pub fn NoteSync.next(mut n: NoteSync, push_id: str, groups: bool) -> Option<Call> {
+    if n.busy { return .None }
+    // An unanswered push goes first: until it settles we do not know what the server holds.
+    if n.saved.pending is .Some(p) {
+        n.busy = true
+        return .Some(.Push { base: p.base, push: p.id.clone(), text: p.text.clone(), group: p.group.clone() })
+    }
+    // A note that has never been pushed has nothing to fetch. If the id is taken, the push says so.
+    if n.stale && !(n.saved.version == 0 && !n.saved.text.is_empty()) {
+        n.stale = false
+        n.busy = true
+        return .Some(.Pull)
+    }
+    n.stale = false
+    if !n.dirty(groups) { return .None }
+    let text: str = n.saved.text.clone()
+    let group: Option<str> = if groups { .Some(n.saved.group.clone()) } else { .None }
+    n.saved.pending = .Some(Pending { id: push_id.clone(), base: n.saved.version, text: text.clone(), group: group.clone() })
+    n.busy = true
+    .Some(.Push { base: n.saved.version, push: push_id.clone(), text, group })
+}
+
+/// The answer to a pull. Returns what it changed in the text.
+pub fn NoteSync.pulled(mut n: NoteSync, remote: Option<Remote>) -> Vec<Splice> {
+    n.busy = false
+    let .Some(r) = remote else {
+        // The server has lost this note, or is a different server. Push it again as a new one.
+        n.saved.version = 0
+        n.saved.base = ""
+        n.saved.base_group = ""
+        return []
+    }
+    if r.version == n.saved.version { return [] }
+    n.accept(r)
+}
+
+/// The push was saved as `version`. `groups` says whether the server took the group too.
+pub fn NoteSync.pushed(mut n: NoteSync, version: u64, groups: bool) {
+    n.busy = false
+    if n.saved.pending is .Some(p) {
+        n.saved.base = p.text.clone()
+        if groups && p.group is .Some(g) { n.saved.base_group = g.clone() }
+    }
+    n.saved.version = version
+    n.saved.pending = .None
+}
+
+/// The push was turned down because the note has moved on. Returns what the merge changed.
+pub fn NoteSync.refused(mut n: NoteSync, remote: Remote) -> Vec<Splice> {
+    n.busy = false
+    n.saved.pending = .None
+    n.accept(remote)
+}
+
+/// No answer came. The pending push stays, to be sent again unchanged.
+pub fn NoteSync.failed(mut n: NoteSync) {
+    n.busy = false
+    n.stale = true
+}
+
+priv fn NoteSync.accept(mut n: NoteSync, r: Remote) -> Vec<Splice> {
+    let edits: Vec<Splice> = incoming(n.saved.base, n.saved.text, r.text)
+    n.saved.text = spliced(n.saved.text, edits)
+    n.saved.base = r.text.clone()
+    n.saved.version = r.version
+    if r.group is .Some(g) {
+        // A move made here wins over one made elsewhere.
+        if n.saved.group == n.saved.base_group { n.saved.group = g.clone() }
+        n.saved.base_group = g.clone()
+    }
+    edits
+}

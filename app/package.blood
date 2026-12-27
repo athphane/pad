@@ -1,0 +1,28 @@
+/// The native desktop app. It is its own package so that the server never links a GPU library.
+Package {
+    name: "pad-app"
+    version: "0.1.0"
+    src: "src"
+    entry: "desk.main"
+    toolchain: "0.0.25"
+    deps: [
+        Dep { name: "color", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "math.tex", source: .Blood, caps: [] }
+        Dep { name: "mermaid", source: .Blood, caps: [] }
+        Dep { name: "syntax", source: .Blood, caps: [] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.doc", source: .Blood }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    /// The ruler measures text through the window host of `ui`.
+    ffi: .Some { value: Ffi { symbols: [] } }
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,111 @@
+namespace pad
+
+const A: str = "aaaaaaaa"
+
+test "a push against the current version is saved and a stale one gets the note back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Notes.Disk("data") } {
+        assert Notes.push(A, 0, "p1", "one", .None)? == .Accepted(1)
+        assert Notes.push(A, 1, "p2", "two", .None)? == .Accepted(2)
+        assert Notes.push(A, 1, "p3", "other", .None)? is .Stale(note) && note.version == 2 && note.text == "two"
+        assert Notes.read(A)?.text == "two"
+    }
+}
+
+test "a retried push is answered with its own version and not applied twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Notes.Disk("data") } {
+        assert Notes.push(A, 0, "p1", "one", .None)? == .Accepted(1)
+        assert Notes.push(A, 1, "p2", "two", .None)? == .Accepted(2)
+        assert Notes.push(A, 0, "p1", "one", .None)? == .Accepted(1)
+        assert Notes.read(A)?.text == "two"
+    }
+}
+
+test "notes survive a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { Notes.Disk("data") } { let _ = Notes.push(A, 0, "p1", "# Kept\nyes \"quoted\" ünï", .None)? }
+        provide { Notes.Disk("data") } {
+            assert Notes.read(A)?.text == "# Kept\nyes \"quoted\" ünï"
+            assert Notes.list().len() == 1 && Notes.list()[0].title == "Kept"
+        }
+    }
+}
+
+test "a damaged note file stops startup and names the file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("data/notes")?
+        std.sys.write_text("data/notes/aaaaaaaa.json", "{oops")?
+        let seen: str = try {
+            provide { Notes.Disk("data") } { "${Notes.list().len()}" }
+        } catch {
+            BadNoteFile { path } => path,
+            _ => ?,
+        }
+        assert seen == "data/notes/aaaaaaaa.json"
+    }
+}
+
+test "deleting hides a note and pushing or restoring brings it back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Notes.Disk("data") } {
+        let _ = Notes.push(A, 0, "p1", "one", .None)?
+        Notes.set_deleted(A, true)?
+        assert Notes.list().is_empty()
+        Notes.set_deleted(A, false)?
+        assert Notes.list().len() == 1
+        Notes.set_deleted(A, true)?
+        assert Notes.push(A, 1, "p2", "one more", .None)? == .Accepted(2)
+        assert Notes.list().len() == 1
+    }
+}
+
+test "wiping most of a note keeps the old text in history" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Notes.Disk("data") } {
+        let _ = Notes.push(A, 0, "p1", "a long and useful paragraph", .None)?
+        let _ = Notes.push(A, 1, "p2", "", .None)?
+        assert std.sys.Fs.read_text("data/history/aaaaaaaa/1.md")? == "a long and useful paragraph"
+    }
+}
+
+test "ids that could leave the notes folder are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Notes.Disk("data") } {
+        for bad in ["../../etc/x", "short", "UPPERCASE1", "has space1", ""] {
+            let refused: bool = try {
+                let _ = Notes.push(bad, 0, "p", "x", .None)?
+                false
+            } catch {
+                BadId { .. } => true,
+                _ => ?,
+            }
+            assert refused
+        }
+    }
+}
+
+test "titles skip markers and blank lines and cut on a character" {
+    assert title_of("\n\n## Shopping\nmilk") == "Shopping"
+    assert title_of("- [ ] call") == "call"
+    assert title_of("  \n") == ""
+    let long: str = ""
+    for _ in 0..60 { long.push("é") }
+    assert title_of(long).len() == 80
+}
+
+test "a group is kept by clients that do not know it and changes without touching the note's age" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Notes.Disk("data") } {
+        assert Notes.push(A, 0, "p1", "one", .Some(" Work\n"))? == .Accepted(1)
+        assert Notes.list()[0].group == "Work"
+        assert Notes.push(A, 1, "p2", "two", .None)? == .Accepted(2) && Notes.read(A)?.group == "Work"
+        // The same text in another group is a change that an older push must not undo.
+        assert Notes.push(A, 2, "p3", "two", .Some("Home"))? == .Accepted(3)
+        assert Notes.push(A, 2, "p4", "three", .Some("Work"))? is .Stale(note) && note.group == "Home"
+        assert Notes.push(A, 0, "p5", "two", .Some("Home"))? == .Accepted(3)
+        assert Notes.push(A, 3, "p6", "two", .Some(""))? == .Accepted(4) && Notes.read(A)?.group == ""
+    }
+}
+
+test "notes saved before there were groups still load" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("data/notes")?
+        std.sys.write_text("data/notes/aaaaaaaa.json", "{\"id\":\"aaaaaaaa\",\"version\":3,\"text\":\"old\",\"updated_ms\":5,\"deleted\":false,\"snapshot_ms\":5,\"pushes\":[]}")?
+        provide { Notes.Disk("data") } { assert Notes.read(A)?.text == "old" && Notes.read(A)?.group == "" }
+    }
+}

@@ -1,0 +1,790 @@
+/// What the app knows and how it reacts. The main loop carries out what it leaves in the outboxes.
+namespace desk
+
+@derive(Copy, Eq, Show)
+pub enum Panel { Closed, Notes, Ask, Connect, Group, Rename }
+
+pub enum Msg {
+    Input(ui.InputEvent)
+    Window(ui.WindowInfo)
+    /// A thread posted news, or a timer came due.
+    Wake
+    Blink
+    Show(Panel)
+    New
+    Open(str)
+    Delete(str)
+    Undo
+    Query(str)
+    /// Opens the group panel for a note.
+    Move(str)
+    /// Puts the note that the panel is for in a group.
+    Into(str)
+    /// A blank page that will belong to a group.
+    NewIn(str)
+    Fold(str)
+    EditGroup(str)
+    GroupName(str)
+    Rename
+    Ungroup
+    Pick { down: bool }
+    Go
+    AskText(str)
+    Engine(str)
+    /// Switches between light and dark.
+    Theme
+    Write
+    Stop
+    LinkText(str)
+    Connect
+    Escape
+    Quit
+}
+
+pub struct Notice { pub text: str, pub until_ns: u64, pub undo: bool = false }
+
+pub struct Outbox {
+    pub jobs: Vec<Job> = []
+    pub prompts: Vec<Prompt> = []
+    /// Answers up to this one are to be given up.
+    pub stopped: u64 = 0
+    pub links: Vec<Link> = []
+    pub urls: Vec<str> = []
+}
+
+pub struct App {
+    pub dir: str
+    pub settings: Settings
+    pub look: Look
+    /// What the desktop asks for, and whether `--theme` overrules everything until it is switched.
+    pub desk_dark: bool = false
+    pub held: bool = false
+    pub notes: Vec<NoteSync> = []
+    /// The note on screen. It joins `notes` once there is something in it.
+    pub id: str = ""
+    pub editor: Editor = Editor {}
+    /// How wide the list of notes is, or 0 while the window is too narrow for it.
+    pub side: f32 = 0.0
+    pub panel: Panel = .Closed
+    pub query: str = ""
+    /// The group of the open page, until it becomes a note.
+    pub group: str = ""
+    /// Whether the server knows groups. An older one does not say.
+    pub groups: bool = true
+    /// The note that the group panel is for.
+    pub moving: str = ""
+    /// The group being renamed, and its new name.
+    pub renaming: str = ""
+    pub name: str = ""
+    pub pick: u64 = 0
+    pub ask: str = ""
+    pub link: str = ""
+    pub link_error: str = ""
+    pub live: bool = false
+    pub why: Option<Why> = .None
+    pub notice: Option<Notice> = .None
+    pub active: bool = false
+    pub lit: bool = true
+    pub touched_ns: u64 = 0
+    pub host: u64 = 0
+    pub out: Outbox = Outbox {}
+    /// The prompt being answered, or 0.
+    pub run: u64 = 0
+    /// Set once the window has been closed and the last changes are being sent.
+    pub closing_ns: u64 = 0
+    pub dragging: bool = false
+    pub now_ms: i64 = 0
+    priv runs: u64 = 0
+    priv trash: Option<Saved> = .None
+    /// Which groups notes were in before the last change to a whole group, for undo.
+    priv before: Vec<(str, str)> = []
+    priv push_ns: u64 = 0
+    priv save_ns: u64 = 0
+    priv retry_ns: u64 = 0
+    priv list_ns: u64 = 0
+    priv unsaved: bool = false
+}
+
+/// How long after the last key a change is sent, and written to disk.
+priv const PUSH_DELAY_NS: u64 = 400_000_000
+priv const SAVE_DELAY_NS: u64 = 250_000_000
+priv const RETRY_NS: u64 = 4_000_000_000
+priv const NOTICE_NS: u64 = 8_000_000_000
+/// How much of a long note goes along with a prompt, on each side of the cursor.
+priv const CONTEXT: u64 = 60_000
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+pub fn new_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let out: str = ""
+    let bytes: Vec<u8> = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => { let t: i64 = std.time.wall_ns(); [(t >> (i.to_i64() * 8) & 255).to_u8() for i in 0..8] } }
+    for b in bytes { out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()) & 127); out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()) & 127) }
+    out
+}
+
+/// The first line with something in it, without its Markdown markers.
+pub fn title_of(text: str) -> str {
+    let at: u64 = 0
+    loop {
+        let end: u64 = line_end(text, at)
+        let b: [u8] = text
+        let from: u64 = at
+        while from < end && (b[from] == '#' || b[from] == '>' || b[from] == '*' || b[from] == '-' || b[from] == '+' || b[from] == ' ' || b[from] == 9 || b[from] == '`' || b[from] == '$') { from += 1 }
+        let title: str = text[from..end].trim()
+        if title.starts_with("[ ] ") || title.starts_with("[x] ") { title = title[4..].trim() }
+        if !title.is_empty() { return if title.len() > 80 { title[..title.floor_char_boundary(80)].clone() } else { title } }
+        if end >= text.len() { return "" }
+        at = end + 1
+    }
+}
+
+/// How long ago something was, in words.
+pub fn ago(ms: i64, now: i64) -> str {
+    let minutes: i64 = (now - ms) / 60_000
+    let (n, unit) = if minutes < 1 { return "just now" }
+        else if minutes < 60 { (minutes, "minute") }
+        else if minutes < 60 * 24 { (minutes / 60, "hour") }
+        else if minutes < 60 * 24 * 2 { return "yesterday" }
+        else if minutes < 60 * 24 * 14 { (minutes / 1_440, "day") }
+        else if minutes < 60 * 24 * 60 { (minutes / 10_080, "week") }
+        else if minutes < 60 * 24 * 365 { (minutes / 43_800, "month") }
+        else { (minutes / 525_600, "year") }
+    if n == 1 { "1 $unit ago" } else { "$n ${unit}s ago" }
+}
+
+pub struct Found { pub id: str, pub title: str, pub updated_ms: i64, pub group: str }
+
+/// Notes with every word of `query` in them, newest first.
+pub fn App.found(a: App, query: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let words: Vec<str> = query.trim().lower().split(" ")
+    for n in a.notes {
+        let title: str = title_of(n.saved.text)
+        if title.is_empty() { continue }
+        let low: str = if query.is_empty() { "" } else { "${n.saved.group}\n${n.saved.text}".lower() }
+        if words.all({ w => w.is_empty() || low.contains(w) }) { out.push(Found { id: n.saved.id.clone(), title, updated_ms: n.saved.updated_ms, group: n.saved.group.clone() }) }
+    }
+    out.sort_by { x, y => y.updated_ms.cmp(x.updated_ms) }
+    out
+}
+
+/// One line of the group panel: a group to move to, by name.
+pub struct Choice { pub name: str, pub label: str, pub count: u64 }
+
+/// Every group with a note in it, by name.
+pub fn App.group_names(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in a.notes {
+        if !n.saved.group.is_empty() && !out.contains(n.saved.group) && !title_of(n.saved.text).is_empty() { out.push(n.saved.group.clone()) }
+    }
+    out.sort_by { x, y => x.lower().cmp(y.lower()) }
+    out
+}
+
+/// The group a note is in. The open page can have one before it is a note.
+pub fn App.group_of(a: App, id: str) -> str {
+    if a.slot(id) is .Some(i) { a.notes[i].saved.group.clone() } else if id == a.id { a.group.clone() } else { "" }
+}
+
+/// The title of a note, or nothing for a blank page.
+pub fn App.slot_title(a: App, id: str) -> Option<str> {
+    let .Some(i) = a.slot(id) else { return .None }
+    let title: str = title_of(a.notes[i].saved.text)
+    if title.is_empty() { .None } else { .Some(title) }
+}
+
+/// What the group panel offers for what has been typed.
+pub fn App.choices(a: App) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let typed: str = group_name(a.query)
+    let now: str = a.group_of(a.moving)
+    let known: bool = false
+    for g in a.group_names() {
+        if g.lower() == typed.lower() { known = true }
+        if !g.lower().contains(typed.lower()) || g == now { continue }
+        let count: u64 = 0
+        for n in a.notes { if n.saved.group == g && !title_of(n.saved.text).is_empty() { count += 1 } }
+        out.push(Choice { name: g.clone(), label: g.clone(), count })
+    }
+    if !typed.is_empty() && !known { out.push(Choice { name: typed.clone(), label: "New group “$typed”", count: 0 }) }
+    if typed.is_empty() && !now.is_empty() { out.push(Choice { name: "", label: "Take out of “$now”", count: 0 }) }
+    out
+}
+
+/// A group's name as the server keeps it: one line, no spaces around it, at most 60 bytes.
+pub fn group_name(typed: str) -> str {
+    let out: str = typed.replace("\n", " ").replace("\r", " ").replace("\t", " ").trim()
+    if out.len() <= 60 { out } else { out[..out.floor_char_boundary(60)].trim() }
+}
+
+/// Which of `notes` has this id.
+priv fn App.slot(a: App, id: str) -> Option<u64> { a.notes.find_index { n => n.saved.id == id } }
+
+pub fn App.shown_text(a: App) -> view str from { a } { a.editor.doc.text }
+
+// Opening and saving
+
+/// Shows a note, or a blank page.
+pub fn App.show(mut a: App, id: Option<str>) needs { Ruler, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    a.stop_answer()
+    a.write_out()
+    a.push_ns = 0
+    match id {
+        .Some(at) => {
+            a.id = at.clone()
+            let text: str = if a.slot(at) is .Some(i) { a.notes[i].saved.text.clone() } else { "" }
+            a.editor.open(text)
+            if a.slot(at) is .Some(i) { a.notes[i].stale = true }
+        }
+        .None => {
+            a.id = new_id()
+            a.group = ""
+            a.editor.open("")
+        }
+    }
+    a.panel = .Closed
+    a.redo_layout(false)
+}
+
+pub fn App.redo_layout(mut a: App, follow: bool) needs { Ruler } {
+    a.editor.focused = a.active && a.panel is .Closed
+    // Where that many characters of code end. Letters of ordinary text differ in width.
+    let n: u64 = a.settings.limit
+    a.editor.limit = if n == 0 { 0.0 } else { INSET + Ruler.width("0", MONO, ui.FACE_MONO) * n.to_f32() }
+    a.editor.refresh(a.look, follow)
+}
+
+/// Draws everything in light or dark colours.
+pub fn App.paint(mut a: App, dark: bool) needs { Ruler } {
+    if dark == a.look.dark { return }
+    a.look = Look.of(dark)
+    a.editor.forget()
+    a.redo_layout(false)
+}
+
+/// The desktop's colours, which count unless others were chosen here.
+pub fn App.desktop_asks(mut a: App, dark: bool) needs { Ruler } {
+    a.desk_dark = dark
+    if !a.held && a.settings.theme.is_empty() { a.paint(dark) }
+}
+
+/// Switches between light and dark. Back on the desktop's own, the app goes along with it again.
+pub fn App.switch_theme(mut a: App) needs { Ruler, std.sys.Fs, std.sys.Clock } {
+    let dark: bool = !a.look.dark
+    a.held = false
+    a.settings.theme = if dark == a.desk_dark { "" } else if dark { "dark" } else { "light" }
+    a.keep_settings()
+    a.paint(dark)
+}
+
+/// Takes the edited text over into the note.
+pub fn App.changed(mut a: App) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let text: str = a.editor.doc.text.clone()
+    let ms: i64 = wall_ms()
+    if a.slot(a.id) is .Some(i) {
+        a.notes[i].saved.text = text
+        a.notes[i].saved.updated_ms = ms
+    } else {
+        a.notes.push(NoteSync { saved: Saved { id: a.id.clone(), text, updated_ms: ms, group: a.group.clone() } })
+    }
+    a.unsaved = true
+    a.save_ns = now + SAVE_DELAY_NS
+    a.push_ns = now + PUSH_DELAY_NS
+}
+
+/// Writes the open note to disk if it has changed since the last time.
+pub fn App.write_out(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    if !a.unsaved { return }
+    a.unsaved = false
+    a.save_ns = 0
+    a.keep(a.id.clone())
+}
+
+priv fn App.keep(mut a: App, id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = a.slot(id) else { return }
+    let saved: Saved = a.notes[i].saved.clone()
+    save_note(a.dir, saved) catch { std.sys.IoError { kind, .. } => a.tell("This note could not be saved to disk: $kind.", false) }
+}
+
+pub fn App.tell(mut a: App, text: str, undo: bool) needs { std.sys.Clock } {
+    a.notice = .Some(Notice { text: text.clone(), until_ns: std.sys.Clock.now() + NOTICE_NS, undo })
+}
+
+// Sync
+
+/// Whether anything still has to reach the server.
+pub fn App.behind(a: App) -> bool {
+    if a.settings.link is .None { return false }
+    for n in a.notes { if n.dirty(a.groups) { return true } }
+    false
+}
+
+/// Whether groups were changed here that the server cannot take.
+pub fn App.stuck(a: App) -> bool {
+    if a.groups || a.settings.link is .None { return false }
+    for n in a.notes { if n.saved.group != n.saved.base_group { return true } }
+    false
+}
+
+/// Asks the server for whatever is due.
+pub fn App.pump(mut a: App) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let now: u64 = std.sys.Clock.now()
+    if a.save_ns != 0 && now >= a.save_ns { a.write_out() }
+    if a.notice is .Some(n) && now >= n.until_ns { a.notice = .None }
+    let .Some(link) = a.settings.link else { return }
+    if a.list_ns != 0 && now >= a.list_ns {
+        a.list_ns = 0
+        a.out.jobs.push(Job { link: link.clone(), ask: .List })
+    }
+    if a.retry_ns != 0 {
+        if now < a.retry_ns && a.closing_ns == 0 { return }
+        a.retry_ns = 0
+    }
+    let calls: Vec<(str, Call)> = []
+    let first: str = new_id()
+    let made: u64 = 0
+    for n in mut a.notes {
+        // Wait for a pause in the typing.
+        if n.saved.id == a.id && now < a.push_ns && a.closing_ns == 0 { continue }
+        made += 1
+        if n.next("$first-$made", a.groups) is .Some(c) { calls.push((n.saved.id.clone(), c)) }
+    }
+    for c in calls {
+        if c.1 is .Push { .. } {
+            if c.0 == a.id { a.unsaved = false; a.save_ns = 0 }
+            a.keep(c.0)
+        }
+        a.out.jobs.push(Job { link: link.clone(), ask: .Note { id: c.0.clone(), call: c.1.clone() } })
+    }
+}
+
+/// When the main loop has to call [[App.pump]] again, if nothing else happens.
+pub fn App.due(a: App) -> Option<u64> {
+    let at: u64 = 0
+    for t in [a.save_ns, if a.behind() { a.push_ns } else { 0 }, a.retry_ns, a.list_ns, a.closing_ns, if a.notice is .Some(n) { n.until_ns } else { 0 }] {
+        if t != 0 && (at == 0 || t < at) { at = t }
+    }
+    if at == 0 { .None } else { .Some(at) }
+}
+
+/// Puts what a merge changed into the open page and saves the note.
+priv fn App.merged(mut a: App, id: str, edits: Vec<Splice>) needs { Ruler, std.sys.Fs, std.sys.Clock } {
+    if id == a.id && !edits.is_empty() {
+        a.editor.doc.merge(edits)
+        a.redo_layout(false)
+    }
+    a.keep(id)
+}
+
+pub fn App.hear(mut a: App, move news: News) needs { Ruler, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now: u64 = std.sys.Clock.now()
+    match move news {
+        .Heads(heads) => {
+            let known: Set<str> = Set.new()
+            if !heads.is_empty() { a.groups = heads.all { h => h.group is .Some(_) } }
+            for h in heads {
+                known.insert(h.id.clone())
+                if a.slot(h.id) is .Some(i) {
+                    if a.notes[i].saved.version != h.version { a.notes[i].stale = true }
+                    if !a.notes[i].dirty(a.groups) { a.notes[i].saved.updated_ms = h.updated_ms }
+                } else {
+                    a.notes.push(NoteSync { saved: Saved { id: h.id.clone(), updated_ms: h.updated_ms }, stale: true })
+                }
+            }
+            // A note the list leaves out was deleted or emptied elsewhere. Its own answer says which.
+            for n in mut a.notes {
+                if !known.contains(n.saved.id) && n.saved.version > 0 && !n.saved.text.trim().is_empty() { n.stale = true }
+            }
+        }
+        .Pulled { id, note } => {
+            let gone: bool = false
+            let edits: Vec<Splice> = []
+            if a.slot(id) is .Some(i) {
+                if note is .Some(r) && r.deleted && !a.notes[i].dirty(a.groups) && id != a.id { gone = true }
+                else { edits = a.notes[i].pulled(note) }
+            }
+            if gone { a.drop_note(id) } else { a.merged(id, edits) }
+        }
+        .Saved { id, version, groups } => {
+            a.groups = groups
+            if a.slot(id) is .Some(i) { a.notes[i].pushed(version, groups) }
+            a.keep(id)
+        }
+        .Refused { id, note } => {
+            let edits: Vec<Splice> = []
+            if a.slot(id) is .Some(i) { edits = a.notes[i].refused(note) }
+            a.merged(id, edits)
+        }
+        .Failed { id, why } => {
+            if id is .Some(at) && a.slot(at) is .Some(i) { a.notes[i].failed() }
+            a.retry_ns = now + RETRY_NS
+            if why is .Offline { a.live = false; a.why = .Some(.Offline) }
+            else if why is .Token { a.why = .Some(.Token) }
+            else if why is .Said(text) { a.tell(text, false) }
+        }
+        .Deleted { id } => {
+            if a.slot(id) is .Some(i) { a.trash = .Some(a.notes[i].saved.clone()); a.before = [] }
+            let title: str = if a.trash is .Some(t) { title_of(t.text) } else { "" }
+            a.drop_note(id)
+            if id == a.id { a.show(.None) }
+            a.tell("Deleted “$title”.", true)
+        }
+        .Restored { id } => {
+            if a.trash is .Some(t) && t.id == id { a.notes.push(NoteSync { saved: t.clone(), stale: true }) }
+            a.trash = .None
+            a.keep(id)
+            a.show(.Some(id))
+        }
+        .Live { on, why } => {
+            a.live = on
+            a.why = why
+            if on {
+                // Fetch first, then send what was written while away.
+                a.retry_ns = 0
+                a.list_ns = now
+                for n in mut a.notes { if n.dirty(a.groups) { n.stale = true } }
+            }
+        }
+        .Changed { id, version } => {
+            if a.slot(id) is .Some(i) { if a.notes[i].saved.version < version { a.notes[i].stale = true } }
+            else { a.list_ns = now }
+            a.list_ns = if a.list_ns == 0 { now + 300_000_000 } else { a.list_ns }
+        }
+        .Answer { run, text } => {
+            if run == a.run && run != 0 {
+                a.editor.doc.answer(text, now)
+                a.changed()
+                a.redo_layout(a.editor.doc.target is .Some(t) && a.editor.doc.sel == t)
+            }
+        }
+        .Answered { run, why } => {
+            if run != a.run || run == 0 { return }
+            a.finish_answer()
+            match why {
+                .Some(.Said(text)) => { a.tell(text, false) }
+                .Some(.Offline) => { a.tell("The server cannot be reached.", false) }
+                .Some(.Token) => { a.why = .Some(.Token) }
+                .None => { a.ask = "" }
+            }
+        }
+    }
+}
+
+priv fn App.drop_note(mut a: App, id: str) needs { std.sys.Fs } {
+    a.notes.retain { n => n.saved.id != id }
+    forget_note(a.dir, id)
+}
+
+// Asking
+
+priv fn App.finish_answer(mut a: App) {
+    a.run = 0
+    a.editor.doc.target = .None
+    a.editor.doc.end_step()
+}
+
+priv fn App.stop_answer(mut a: App) {
+    if a.run != 0 { a.out.stopped = a.run; a.finish_answer() }
+}
+
+/// The request, and the note with the cursor or selection marked.
+pub fn prompt_for(d: Doc, request: str) -> str {
+    let from: u64 = d.sel.from()
+    let to: u64 = d.sel.to()
+    let start: u64 = d.text.floor_char_boundary(from - std.num.min(from, CONTEXT))
+    let end: u64 = d.text.floor_char_boundary(std.num.min(d.text.len(), to + CONTEXT))
+    let middle: str = if from == to { "<cursor/>" } else { "<selection>${d.text[from..to]}</selection>" }
+    "$request\n\n<note>\n${d.text[start..from]}$middle${d.text[to..end]}\n</note>\n"
+}
+
+priv fn App.write(mut a: App) needs { Ruler } {
+    let request: str = a.ask.trim()
+    if request.is_empty() || a.run != 0 { return }
+    let .Some(link) = a.settings.link else { a.panel = .Connect; return }
+    a.runs += 1
+    a.run = a.runs
+    a.out.prompts.push(Prompt { link: link.clone(), engine: a.settings.engine.clone(), text: prompt_for(a.editor.doc, request), run: a.run })
+    a.editor.doc.target = .Some(a.editor.doc.sel)
+    a.panel = .Closed
+    a.redo_layout(true)
+}
+
+// Reacting
+
+pub fn App.on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now: u64 = std.sys.Clock.now()
+    a.now_ms = wall_ms()
+    match move msg {
+        .Input(e) => a.input(move e, now, mut cmds)
+        .Window(i) => {
+            let was: bool = a.active
+            a.active = i.focused
+            a.side = if i.w >= PAGE_MIN + SIDE { SIDE } else { 0.0 }
+            if a.editor.width != i.w - a.side { a.editor.forget() }
+            a.editor.width = i.w - a.side
+            a.editor.height = i.h - HEADER
+            a.touched_ns = now
+            a.lit = true
+            a.redo_layout(false)
+            if a.active && !was && a.panel is .Closed { cmds.focus(PAGE()) }
+        }
+        .Wake => {}
+        .Blink => { a.lit = !a.lit || now - a.touched_ns > 10_000_000_000 }
+        .Show(p) => {
+            a.panel = if a.panel == p { .Closed } else { p }
+            a.query = ""
+            a.pick = 0
+            a.link_error = ""
+            if a.panel is .Notes { a.list_ns = now }
+            a.redo_layout(false)
+            if a.panel is .Group { a.moving = a.id.clone() }
+            match a.panel {
+                .Group => cmds.focus(field_id("group"))
+                .Rename => cmds.focus(field_id("name"))
+                .Notes => cmds.focus(field_id("find"))
+                .Ask => cmds.focus(field_id("ask"))
+                .Connect => cmds.focus(field_id("link"))
+                .Closed => cmds.focus(PAGE())
+            }
+        }
+        .New => { a.show(.None); cmds.focus(PAGE()) }
+        .Open(id) => {
+            // The open note stays as it is, with its cursor and place on the page.
+            if id == a.id { a.panel = .Closed; a.redo_layout(false) } else { a.show(.Some(id)) }
+            cmds.focus(PAGE())
+        }
+        .Delete(id) => a.delete(id)
+        .Undo => a.undelete()
+        .Query(q) => { a.query = q; a.pick = 0 }
+        .Pick { down } => {
+            let n: u64 = if a.panel is .Group { a.choices().len() } else { a.found(a.query).len() }
+            if down && a.pick + 1 < n { a.pick += 1 }
+            if !down && a.pick > 0 { a.pick -= 1 }
+        }
+        .Go => {
+            if a.panel is .Group {
+                let some: Vec<Choice> = a.choices()
+                if a.pick < some.len() { a.into(some[a.pick].name); cmds.focus(PAGE()) }
+                return
+            }
+            let all: Vec<Found> = a.found(a.query)
+            if a.pick < all.len() { a.show(.Some(all[a.pick].id.clone())); cmds.focus(PAGE()) }
+        }
+        .Move(id) => {
+            a.moving = id
+            a.query = ""
+            a.pick = 0
+            a.panel = .Group
+            a.redo_layout(false)
+            cmds.focus(field_id("group"))
+        }
+        .Into(name) => { a.into(name); cmds.focus(PAGE()) }
+        .NewIn(name) => {
+            a.show(.None)
+            a.group = name.clone()
+            if a.settings.folded.contains(name) { a.fold(name) }
+            cmds.focus(PAGE())
+        }
+        .Fold(name) => a.fold(name)
+        .Theme => {
+            a.switch_theme()
+            if a.panel is .Closed { cmds.focus(PAGE()) }
+        }
+        .EditGroup(name) => {
+            a.renaming = name.clone()
+            a.name = name
+            a.panel = .Rename
+            a.redo_layout(false)
+            cmds.focus(field_id("name"))
+        }
+        .GroupName(t) => { a.name = t }
+        .Rename => {
+            let to: str = a.known_group(a.name)
+            if to.is_empty() { return }
+            if to != a.renaming { a.regroup(to) }
+            a.panel = .Closed
+            a.redo_layout(false)
+            cmds.focus(PAGE())
+        }
+        .Ungroup => {
+            a.regroup("")
+            a.panel = .Closed
+            a.redo_layout(false)
+            cmds.focus(PAGE())
+        }
+        .AskText(t) => { a.ask = t }
+        .Engine(name) => {
+            a.settings.engine = name
+            a.keep_settings()
+            cmds.focus(field_id("ask"))
+        }
+        .Write => { a.write(); if a.panel is .Closed { cmds.focus(PAGE()) } }
+        .Stop => { a.stop_answer(); a.redo_layout(false); cmds.focus(PAGE()) }
+        .LinkText(t) => { a.link = t; a.link_error = "" }
+        .Connect => {
+            match read_link(a.link) {
+                .Some(l) => {
+                    a.settings.link = .Some(l.clone())
+                    a.keep_settings()
+                    a.out.links.push(l)
+                    a.why = .None
+                    a.link = ""
+                    a.panel = .Closed
+                    a.retry_ns = 0
+                    a.redo_layout(false)
+                    cmds.focus(PAGE())
+                }
+                .None => { a.link_error = "Paste the whole link that the server printed, with the part after #." }
+            }
+        }
+        .Escape => {
+            if a.panel is .Closed { a.stop_answer() }
+            a.panel = .Closed
+            a.redo_layout(false)
+            cmds.focus(PAGE())
+        }
+        .Quit => {
+            a.stop_answer()
+            a.write_out()
+            // Give the last words a moment to reach the server. They are on disk either way.
+            if a.behind() && a.live { a.closing_ns = now + 2_500_000_000 } else { cmds.quit() }
+        }
+    }
+}
+
+/// A typed name, or the group that differs from it only in capitals.
+pub fn App.known_group(a: App, typed: str) -> str {
+    let name: str = group_name(typed)
+    for g in a.group_names() { if g.lower() == name.lower() && g != a.renaming { return g.clone() } }
+    name
+}
+
+/// Moves the note that the group panel is for. Its text stays, so it does not become newer.
+pub fn App.into(mut a: App, name: str) needs { Ruler, std.sys.Fs, std.sys.Clock } {
+    let id: str = a.moving.clone()
+    if a.slot(id) is .Some(i) {
+        a.notes[i].saved.group = name.clone()
+        a.keep(id)
+    }
+    if id == a.id { a.group = name.clone() }
+    if a.settings.folded.contains(name) { a.fold(name) }
+    a.panel = .Closed
+    a.redo_layout(false)
+}
+
+priv fn App.fold(mut a: App, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    if a.settings.folded.contains(name) { a.settings.folded.retain { g => g != name } } else { a.settings.folded.push(name.clone()) }
+    a.keep_settings()
+}
+
+/// Moves every note of the group being renamed. This can be undone.
+pub fn App.regroup(mut a: App, to: str) needs { std.sys.Fs, std.sys.Clock } {
+    let from: str = a.renaming.clone()
+    let ids: Vec<str> = []
+    for n in mut a.notes {
+        if n.saved.group == from { n.saved.group = to.clone(); ids.push(n.saved.id.clone()) }
+    }
+    a.before = [(id.clone(), from.clone()) for id in ids]
+    a.trash = .None
+    for id in ids { a.keep(id) }
+    if a.group == from { a.group = to.clone() }
+    a.settings.folded.retain { g => g != from }
+    a.keep_settings()
+    a.tell(if to.is_empty() { "“$from” is no longer a group." } else { "“$from” is now “$to”." }, true)
+}
+
+priv fn App.keep_settings(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    save_settings(a.dir, a.settings) catch { std.sys.IoError { kind, .. } => a.tell("The settings could not be saved: $kind.", false) }
+}
+
+priv fn App.delete(mut a: App, id: str) needs { Ruler, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(i) = a.slot(id) else { return }
+    let saved: Saved = a.notes[i].saved.clone()
+    if saved.version > 0 && a.settings.link is .Some(link) {
+        if !a.live { a.tell("Connect to the server to delete this note.", false); return }
+        a.out.jobs.push(Job { link: link.clone(), ask: .Delete { id: id.clone() } })
+        return
+    }
+    let title: str = title_of(saved.text)
+    a.trash = .Some(saved)
+    a.before = []
+    a.drop_note(id)
+    if id == a.id { a.unsaved = false; a.show(.None) }
+    a.tell("Deleted “$title”.", true)
+}
+
+pub fn App.undelete(mut a: App) needs { Ruler, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    a.notice = .None
+    if !a.before.is_empty() {
+        for b in std.mem.replace(mut a.before, []) {
+            if a.slot(b.0) is .Some(i) { a.notes[i].saved.group = b.1.clone(); a.keep(b.0) }
+            if b.0 == a.id { a.group = b.1.clone() }
+        }
+        return
+    }
+    let .Some(t) = a.trash else { return }
+    let saved: Saved = t.clone()
+    if saved.version > 0 && a.settings.link is .Some(link) {
+        a.out.jobs.push(Job { link: link.clone(), ask: .Restore { id: saved.id.clone() } })
+        return
+    }
+    a.trash = .None
+    let id: str = saved.id.clone()
+    a.notes.push(NoteSync { saved })
+    a.keep(id)
+    a.show(.Some(id))
+}
+
+priv fn App.input(mut a: App, move e: ui.InputEvent, now: u64, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, std.sys.Clock } {
+    let x: f32 = e.x - MARGIN
+    let y: f32 = e.y + a.editor.scroll
+    let after: After = .Moved
+    match e.kind {
+        .Text { text } => { a.editor.type_text(text, now); after = .Changed }
+        .Key { key, .. } => { after = a.editor.key(key, e.mods, now) }
+        .Down { button, clicks } => {
+            if !(button is .Left) { return }
+            let hit: Target = a.editor.target_at(x, y)
+            if hit is .Tick { line } { a.editor.doc.tick(line, now); after = .Changed }
+            else if hit is .Open(url) && e.mods.cmd { a.out.urls.push(url); after = .Nothing }
+            else { a.editor.press(x, y, clicks, e.mods.shift); a.dragging = true }
+        }
+        .Move => {
+            a.editor.drag(x, y)
+            if e.y < 0.0 { a.editor.scroll += e.y * 0.3 }
+            if e.y > a.editor.height { a.editor.scroll += (e.y - a.editor.height) * 0.3 }
+            a.touched_ns = now
+            a.lit = true
+            a.redo_layout(false)
+            return
+        }
+        .Wheel { dy, .. } => {
+            a.editor.scroll += dy * 2.5
+            a.editor.clamp()
+            return
+        }
+        .Up { .. } | .Cancel => { a.dragging = false; return }
+        _ => return
+    }
+    a.touched_ns = now
+    a.lit = true
+    match after {
+        .Copy | .Cut => {
+            let ok: bool = ui.engine.host_clipboard_write(a.host, a.editor.doc.selected())
+            if !ok { a.tell("The clipboard did not take that.", false); return }
+            if after is .Copy { return }
+            a.editor.doc.put("", .Never, now)
+            after = .Changed
+        }
+        .Paste => {
+            let .Some(text) = ui.engine.host_clipboard_read(a.host) else { return }
+            a.editor.doc.put(text.replace("\r\n", "\n").replace("\r", "\n"), .Never, now)
+            after = .Changed
+        }
+        .Nothing => return
+        _ => {}
+    }
+    if after is .Changed { a.changed() }
+    a.redo_layout(true)
+}

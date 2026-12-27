@@ -1,0 +1,189 @@
+/// `pad`: the desktop window.
+namespace desk
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(last_wins: true, value_name: "LINK", help: "the link the server prints when it starts") connect: Option<str>,
+    @cli.Command(last_wins: true, value_name: "DIR", help: "where this device keeps its notes (default: ~/.local/share/pad-app)") data: Option<str>,
+    @cli.Command(last_wins: true, value_name: "N", help: "draw the limit line after N characters, or 0 for none; remembered (default: 80)") limit: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "light|dark", help: "colours for this run only; the button at the top right remembers its own") theme: Option<str>,
+}
+
+/// Whether the desktop asks for dark colours, from its settings portal.
+priv fn wants_dark() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("busctl")
+    for a in ["--user", "call", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "Read", "ss", "org.freedesktop.appearance", "color-scheme"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 1_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.stdout.trim().ends_with("u 1")
+}
+
+/// The maths font sits next to the program.
+priv fn math_font() -> str needs { std.sys.Process, std.sys.Fs } {
+    let me: str = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return "" }
+    let dir: str = me[..me.rfind("/") ?? 0].clone()
+    for path in ["$dir/pad-math.ttf", "$dir/../share/pad/pad-math.ttf", "$dir/../app/fonts/pad-math.ttf"] {
+        if (std.sys.Fs.exists(path) ?? false) { return path.clone() }
+    }
+    ""
+}
+
+/// Hands an address to the desktop's browser, without waiting for it.
+priv fn open_url(url: str) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("setsid")
+    for a in ["--fork", "xdg-open", url.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 1_000_000_000)
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("pad: could not open $url: $kind"); return } }
+}
+
+priv fn load_fonts(host: u64, files: (Option<str>, Option<str>, str)) needs { ui.WindowHost } {
+    if files.0 is .Some(f) { let _ = ui.WindowHost.font(host, FACE_ITALIC.to_u64(), f, 0) }
+    if files.1 is .Some(f) { let _ = ui.WindowHost.font(host, FACE_BOLD_ITALIC.to_u64(), f, 0) }
+    if !files.2.is_empty() { let _ = ui.WindowHost.font(host, FACE_MATH.to_u64(), files.2, 0) }
+}
+
+priv fn window_spec(a: App) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1040.0, 720.0), min: .Some(ui.app.Size.new(360.0, 280.0)), visible: a.closing_ns == 0 },
+        theme: if a.look.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+    }
+}
+
+priv fn run_window(mut a: App, news: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, prompts: std.sync.Channel<Prompt>, links: std.sync.Channel<Link>, stopped: std.sync.Atomic<u64>, rx: std.os.Fd)
+    needs { std.sys.Host, ui.WindowHost, Ruler }
+{
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let files: (Option<str>, Option<str>, str) = (font_file("sans-serif:italic"), font_file("sans-serif:bold:italic"), math_font())
+    let wake_fd: i32 = rx.borrow().raw_fd()
+    let scale: f32 = 0.0
+    let checked_ns: u64 = std.sys.Clock.now()
+    let was_active: bool = false
+    while r.next(mut a,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "pad", window_spec(s))
+            sh.on_change { i => Msg.Window(i) }
+            sh.on_close(.Quit)
+            sh.fd(wake_fd, .Wake)
+            if s.due() is .Some(at) { sh.at("due", at, .Wake) }
+            // Keeps "5 minutes ago" true while nothing else happens.
+            sh.every("clock", std.time.millis(20_000), .Wake)
+            if s.active && s.editor.focused { sh.every("blink", std.time.millis(530), .Blink) }
+        },
+        { _, s, mut v => draw_app(s, mut v) },
+        { mut s, move m, mut cmds => s.on(move m, mut cmds) })
+    {
+        let host: u64 = r.window_handle(ui.app.MAIN)
+        let now: u64 = std.sys.Clock.now()
+        if host == 0 && a.host == 0 && now - checked_ns > 5_000_000_000 {
+            std.sys.Stdio.eprintln("pad: the desktop did not open a window")
+            break
+        }
+        if host != 0 {
+            let size: f32 = if r.window(ui.app.MAIN) is .Some(i) { i.scale } else { 1.0 }
+            if host != a.host || size != scale {
+                a.host = host
+                scale = size
+                load_fonts(host, files)
+                Ruler.attach(host, size)
+                a.editor.forget()
+                a.redo_layout(false)
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+        // The desktop's colours can change while the window is in the background.
+        if a.active && !was_active && now - checked_ns > 1_000_000_000 {
+            checked_ns = now
+            let was: bool = a.look.dark
+            a.desktop_asks(wants_dark())
+            if was != a.look.dark { r.invalidate(ui.app.MAIN) }
+        }
+        was_active = a.active
+        let junk = std.bytes.Bytes.new()
+        // An empty socket only means that something else woke the loop.
+        let _ = std.sys.Net.recv_upto(rx, mut junk, 4096) catch { std.sys.IoError { .. } => 0 }
+        let heard: bool = false
+        while news.try_recv() is .Ok(n) { a.hear(n); heard = true }
+        let had: bool = a.notice is .Some(_)
+        a.pump()
+        if heard || had != (a.notice is .Some(_)) { r.invalidate(ui.app.MAIN) }
+        std.mem.replace(mut a.out.jobs, []).drain_with { move j => let _ = jobs.send(move j) }
+        stopped.store(a.out.stopped, .Release)
+        std.mem.replace(mut a.out.prompts, []).drain_with { move p => let _ = prompts.send(move p) }
+        std.mem.replace(mut a.out.links, []).drain_with { move l => let _ = links.send(move l) }
+        for u in std.mem.replace(mut a.out.urls, []) { open_url(u) }
+        if a.closing_ns != 0 && (!a.behind() || !a.live || now >= a.closing_ns) { break }
+    }
+    a.write_out()
+}
+
+priv fn start(args: Cli) needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost } fails { Trouble } {
+    if std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .None && std.sys.Env.var_non_empty("DISPLAY") is .None {
+        fail Trouble { message: "there is no desktop to open a window on" }
+    }
+    let dir: str = if args.data is .Some(d) { d.clone() } else { data_dir()? }
+    try {
+        open_dir(dir)?
+        let settings: Settings = load_settings(dir)
+        if args.connect is .Some(text) {
+            let .Some(link) = read_link(text) else { fail Trouble { message: "that is not a link from the server. It looks like http://localhost:4747/#…" } }
+            settings.link = .Some(link)
+        }
+        if args.limit is .Some(n) { settings.limit = std.num.min(n, 1000) }
+        if args.connect is .Some(_) || args.limit is .Some(_) { save_settings(dir, settings)? }
+        let desk_dark: bool = wants_dark()
+        let dark: bool = if args.theme is .Some(t) { t == "dark" } else if settings.theme.is_empty() { desk_dark } else { settings.theme == "dark" }
+        let a = App { dir: dir.clone(), settings, look: Look.of(dark), desk_dark, held: args.theme is .Some(_) }
+        for saved in load_notes(dir)? { a.notes.push(NoteSync { saved: saved.clone(), stale: false }) }
+        let (rx, tx) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move rx)
+        defer std.sys.Net.close_quiet(move tx)
+        let news = std.sync.Channel.unbounded<News>()
+        defer std.sync.Channel.release(move news)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let prompts = std.sync.Channel.unbounded<Prompt>()
+        defer std.sync.Channel.release(move prompts)
+        let links = std.sync.Channel.unbounded<Link>()
+        defer std.sync.Channel.release(move links)
+        if a.settings.link is .Some(l) { let _ = links.send(l.clone()) }
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let stopped: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        scope {
+            let calls = fork { run_calls(jobs, news, tx) }
+            let live = fork { run_live(links, news, tx, stop.token()) }
+            let asks = fork { run_prompts(prompts, stopped, news, tx) }
+            provide { Ruler.Window(math_font()) } {
+                a.show(.None)
+                run_window(mut a, news, jobs, prompts, links, stopped, rx)
+            }
+            stop.cancel()
+            stopped.store(a.runs, .Release)
+            jobs.close()
+            prompts.close()
+            links.close()
+            calls.join_ok()
+            live.join_ok()
+            asks.join_ok()
+        }
+    } catch {
+        Trouble { message } => fail Trouble { message },
+        std.sys.IoError { kind, path } => fail Trouble { message: "$path: $kind" },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks, ui.WindowHost } {
+        let args: Cli = try { cli.try_parse_env_as<Cli>("pad", "A Markdown scratchpad that syncs.")? } catch { u => return cli.report(u) }
+        try {
+            start(args)?
+            0
+        } catch {
+            Trouble { message } => {
+                std.sys.Stdio.eprintln("pad: $message")
+                1
+            },
+        }
+    }
+}

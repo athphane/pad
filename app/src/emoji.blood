@@ -1,0 +1,324 @@
+/// Finds emoji in text and reads their pictures from the system's colour emoji font.
+///
+/// The toolkit draws text in one colour, so an emoji is drawn as a picture instead.
+namespace desk
+
+/// Characters that may show as one emoji, such as a person, a skin tone and a profession.
+pub struct Cluster {
+    /// Its characters without U+FE0F, which only asks for colour.
+    pub chars: Vec<u32> = []
+    /// Where a shorter emoji could end if the font lacks the whole: how many characters, and the byte behind them.
+    pub ends: Vec<(u64, u64)> = []
+}
+
+/// An emoji the font has. `glyph` is 0 if there is none.
+@derive(Copy)
+pub struct Emoji {
+    pub glyph: u32 = 0
+    /// The byte behind it.
+    pub to: u64 = 0
+    /// Its width, for a font size of 1.
+    pub wide: f32 = 0.0
+}
+
+/// A picture to draw, in points. `up` is how far its top is above the baseline.
+@derive(Copy)
+pub struct Picture {
+    pub id: ui.ImageId
+    pub w: f32
+    pub h: f32
+    pub up: f32
+    /// Pixels per point.
+    pub scale: f32
+}
+
+/// A stretch of a title: plain text, or one emoji.
+pub struct Bit { pub text: str, pub emoji: Emoji = Emoji {} }
+
+priv const COLOUR: u32 = 0xFE0F
+priv const PLAIN: u32 = 0xFE0E
+priv const JOINER: u32 = 0x200D
+priv const KEYCAP: u32 = 0x20E3
+
+/// Older symbols that show in colour without being asked to, as first and last of each stretch.
+priv const IN_COLOUR: [(u32, u32); 38] = [
+    (0x231A, 0x231B), (0x23E9, 0x23EC), (0x23F0, 0x23F0), (0x23F3, 0x23F3), (0x25FD, 0x25FE), (0x2614, 0x2615),
+    (0x2648, 0x2653), (0x267F, 0x267F), (0x2693, 0x2693), (0x26A1, 0x26A1), (0x26AA, 0x26AB), (0x26BD, 0x26BE),
+    (0x26C4, 0x26C5), (0x26CE, 0x26CE), (0x26D4, 0x26D4), (0x26EA, 0x26EA), (0x26F2, 0x26F3), (0x26F5, 0x26F5),
+    (0x26FA, 0x26FA), (0x26FD, 0x26FD), (0x2705, 0x2705), (0x270A, 0x270B), (0x2728, 0x2728), (0x274C, 0x274C),
+    (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797), (0x27B0, 0x27B0), (0x27BF, 0x27BF),
+    (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55), (0x1F000, 0x1F0FF), (0x1F170, 0x1F1E5), (0x1F200, 0x1F2FF),
+    (0x1F300, 0x1F64F), (0x1F680, 0x1FAFF),
+]
+
+priv fn in_colour(cp: u32) -> bool {
+    if cp < 0x231A { return false }
+    for r in IN_COLOUR { if cp >= r.0 && cp <= r.1 { return true } }
+    false
+}
+priv fn is_flag(cp: u32) -> bool { cp >= 0x1F1E6 && cp <= 0x1F1FF }
+priv fn is_tone(cp: u32) -> bool { cp >= 0x1F3FB && cp <= 0x1F3FF }
+priv fn is_tag(cp: u32) -> bool { cp >= 0xE0020 && cp <= 0xE007F }
+
+/// The character at byte `at` and the byte behind it, or 0 at the end.
+priv fn char_at(text: str, at: u64, to: u64) -> (u32, u64) {
+    if at >= to { return (0, at) }
+    let end: u64 = at + 1
+    while end < to && !text.is_char_boundary(end) { end += 1 }
+    (scalar(text, at, end), end)
+}
+
+/// The emoji that may start at byte `at`. It has no ends if there is none.
+pub fn cluster(text: str, at: u64, to: u64) -> Cluster {
+    let c = Cluster {}
+    let (first, e) = char_at(text, at, to)
+    let (next, after) = char_at(text, e, to)
+    if first == '#' || first == '*' || (first >= '0' && first <= '9') {
+        let (cap, end) = if next == COLOUR { char_at(text, after, to) } else { (next, after) }
+        if cap == KEYCAP { c.chars = [first, KEYCAP]; c.ends.push((2, end)) }
+        return c
+    }
+    if first < 0xA9 || next == PLAIN { return c }
+    c.chars.push(first)
+    if is_flag(first) {
+        c.ends.push((1, e))
+        if is_flag(next) { c.chars.push(next); c.ends.push((2, after)) }
+        return c
+    }
+    if !in_colour(first) && next != COLOUR && !is_tone(next) && !(next == JOINER && first >= 0x2190 && first < 0x3000) { return c }
+    let i: u64 = e
+    loop {
+        let (a, b) = char_at(text, i, to)
+        if a == COLOUR { i = b }
+        c.ends.push((c.chars.len(), i))
+        let (tone, behind) = char_at(text, i, to)
+        if is_tone(tone) {
+            c.chars.push(tone)
+            i = behind
+            c.ends.push((c.chars.len(), i))
+        }
+        let tagged: bool = false
+        loop {
+            let (tag, past) = char_at(text, i, to)
+            if !is_tag(tag) { break }
+            c.chars.push(tag)
+            i = past
+            tagged = true
+        }
+        if tagged { c.ends.push((c.chars.len(), i)) }
+        let (join, joined) = char_at(text, i, to)
+        let (more, past) = char_at(text, joined, to)
+        if join != JOINER || more < 0x2190 { break }
+        c.chars.push(JOINER)
+        c.chars.push(more)
+        i = past
+    }
+    c
+}
+
+/// The emoji at byte `at` that the font can show.
+pub fn emoji_at(text: str, at: u64, to: u64) -> Emoji needs { Ruler } {
+    let c: Cluster = cluster(text, at, to)
+    if c.ends.is_empty() { return Emoji {} }
+    let e: Emoji = Ruler.emoji(c)
+    // What joined it to a part the font lacks would show as a box.
+    let (join, behind) = char_at(text, e.to, to)
+    if e.glyph != 0 && join == JOINER { Emoji { to: behind, ..e } } else { e }
+}
+
+/// Splits a title at its emoji.
+pub fn bits(text: str) -> Vec<Bit> needs { Ruler } {
+    let out: Vec<Bit> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let (_, end) = char_at(text, at, text.len())
+        let e: Emoji = emoji_at(text, at, text.len())
+        if e.glyph == 0 { at = end; continue }
+        if at > from { out.push(Bit { text: text[from..at].clone() }) }
+        out.push(Bit { text: text[at..e.to].clone(), emoji: e })
+        at = e.to
+        from = at
+    }
+    if text.len() > from { out.push(Bit { text: text[from..].clone() }) }
+    out
+}
+
+/// How wide a title with emoji is.
+pub fn title_width(text: str, size: f32, face: u8) -> f32 needs { Ruler } {
+    let w: f32 = 0.0
+    for b in bits(text) { w += if b.emoji.glyph != 0 { b.emoji.wide * size } else { Ruler.width(b.text, size, face) } }
+    w
+}
+
+/// How many bytes of a title fit in `room`.
+pub fn title_fit(text: str, size: f32, face: u8, room: f32) -> u64 needs { Ruler } {
+    let left: f32 = room
+    let at: u64 = 0
+    for b in bits(text) {
+        let w: f32 = if b.emoji.glyph != 0 { b.emoji.wide * size } else { Ruler.width(b.text, size, face) }
+        if w > left { return if b.emoji.glyph != 0 { at } else { at + fit(b.text, size, face, left) } }
+        left -= w
+        at += b.text.len()
+    }
+    at
+}
+
+// The font
+
+/// Pictures of a run of glyphs: where their offsets are listed, how wide each entry is, and what they count from.
+@derive(Copy)
+priv struct Run { first: u32, last: u32, list: u64, short: bool, base: u64, big: bool }
+
+pub struct EmojiFont {
+    data: Vec<u8>
+    glyphs: Map<u32, u32>
+    /// Where the tables are that turn several glyphs into one.
+    joins: Vec<u64>
+    runs: Vec<Run>
+    /// Pixels per unit of font size.
+    em: f32
+}
+
+/// One glyph's picture as stored: its PNG and how it sits on the line, in the font's own pixels.
+@derive(Copy)
+priv struct Stored { from: u64, to: u64, left: f32, up: f32, wide: f32 }
+
+// A damaged font reads as zeros instead of stopping the app.
+priv fn n8(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+priv fn n16(d: [u8], at: u64) -> u64 { (n8(d, at) << 8) | n8(d, at + 1) }
+priv fn n32(d: [u8], at: u64) -> u64 { (n16(d, at) << 16) | n16(d, at + 2) }
+priv fn signed(n: u64) -> f32 { if n > 127 { n.to_f32() - 256.0 } else { n.to_f32() } }
+
+/// Reads a font that keeps its emoji as PNG pictures, as Noto Color Emoji does.
+pub fn read_emoji_font(move data: Vec<u8>) -> Option<EmojiFont> {
+    let d: [u8] = data.view_of()
+    let tables: Map<u64, u64> = Map.new()
+    for i in 0..n16(d, 4) { tables.insert(n32(d, 12 + i * 16), n32(d, 12 + i * 16 + 8)) }
+    let .Some(cmap) = tables.lookup(0x636D6170) else { return .None }
+    let .Some(cblc) = tables.lookup(0x43424C43) else { return .None }
+    let .Some(cbdt) = tables.lookup(0x43424454) else { return .None }
+
+    let glyphs: Map<u32, u32> = Map.new()
+    for i in 0..n16(d, cmap + 2) {
+        let t: u64 = cmap + n32(d, cmap + 4 + i * 8 + 4)
+        if n16(d, t) != 12 { continue }
+        for g in 0..std.num.min(n32(d, t + 12), 10_000) {
+            let at: u64 = t + 16 + g * 12
+            let (from, to, glyph) = (n32(d, at), n32(d, at + 4), n32(d, at + 8))
+            if to < from || to - from > 0xFFFF { continue }
+            for cp in from..to + 1 { glyphs.insert(cp.to_u32(), (glyph + cp - from).to_u32()) }
+        }
+    }
+
+    // The largest set of pictures.
+    let size: u64 = 0
+    for i in 0..n32(d, cblc + 4) {
+        if i > 16 { break }
+        let at: u64 = cblc + 8 + i * 48
+        if size == 0 || n8(d, at + 45) > n8(d, size + 45) { size = at }
+    }
+    if size == 0 || n8(d, size + 45) == 0 { return .None }
+    let runs: Vec<Run> = []
+    let list: u64 = cblc + n32(d, size)
+    for i in 0..std.num.min(n32(d, size + 8), 10_000) {
+        let at: u64 = list + i * 8
+        let t: u64 = list + n32(d, at + 4)
+        let (kind, format) = (n16(d, t), n16(d, t + 2))
+        if (kind != 1 && kind != 3) || (format != 17 && format != 18) { continue }
+        runs.push(Run { first: n16(d, at).to_u32(), last: n16(d, at + 2).to_u32(), list: t + 8, short: kind == 3, base: cbdt + n32(d, t + 4), big: format == 18 })
+    }
+    if runs.is_empty() || glyphs.is_empty() { return .None }
+
+    let joins: Vec<u64> = []
+    if tables.lookup(0x47535542) is .Some(gsub) {
+        let all: u64 = gsub + n16(d, gsub + 8)
+        for i in 0..n16(d, all) {
+            let t: u64 = all + n16(d, all + 2 + i * 2)
+            let kind: u64 = n16(d, t)
+            for s in 0..n16(d, t + 4) {
+                let sub: u64 = t + n16(d, t + 6 + s * 2)
+                if kind == 4 { joins.push(sub) } else if kind == 7 && n16(d, sub + 2) == 4 { joins.push(sub + n32(d, sub + 4)) }
+            }
+        }
+    }
+    let em: f32 = n8(d, size + 45).to_f32()
+    .Some(EmojiFont { data: move data, glyphs, joins, runs, em })
+}
+
+/// The place of a glyph in a coverage table.
+priv fn covered(d: [u8], t: u64, glyph: u64) -> Option<u64> {
+    let n: u64 = n16(d, t + 2)
+    if n16(d, t) == 1 {
+        for i in 0..n { if n16(d, t + 4 + i * 2) == glyph { return .Some(i) } }
+        return .None
+    }
+    for i in 0..n {
+        let at: u64 = t + 4 + i * 6
+        if glyph >= n16(d, at) && glyph <= n16(d, at + 2) { return .Some(n16(d, at + 4) + glyph - n16(d, at)) }
+    }
+    .None
+}
+
+/// The one glyph that stands for all of `parts`, or 0.
+priv fn joined(f: EmojiFont, parts: [u32]) -> u32 {
+    if parts.len() == 1 { return parts[0] }
+    let d: [u8] = f.data.view_of()
+    for t in f.joins {
+        let .Some(i) = covered(d, t + n16(d, t + 2), parts[0].to_u64()) else { continue }
+        let set: u64 = t + n16(d, t + 6 + i * 2)
+        for k in 0..n16(d, set) {
+            let one: u64 = set + n16(d, set + 2 + k * 2)
+            if n16(d, one + 2) != parts.len() { continue }
+            let same: bool = for p in 1..parts.len() { if n16(d, one + 4 + (p - 1) * 2) != parts[p].to_u64() { break false } } else { true }
+            if same { return n16(d, one).to_u32() }
+        }
+    }
+    0
+}
+
+priv fn stored(f: EmojiFont, glyph: u32) -> Option<Stored> {
+    let d: [u8] = f.data.view_of()
+    for r in f.runs {
+        if glyph < r.first || glyph > r.last { continue }
+        let i: u64 = (glyph - r.first).to_u64()
+        let (a, b) = if r.short { (n16(d, r.list + i * 2) * 2, n16(d, r.list + i * 2 + 2) * 2) } else { (n32(d, r.list + i * 4), n32(d, r.list + i * 4 + 4)) }
+        if b <= a { return .None }
+        let at: u64 = r.base + a
+        let from: u64 = at + if r.big { 12 } else { 9 }
+        let to: u64 = from + n32(d, from - 4)
+        if to > d.len() || to <= from { return .None }
+        return .Some(Stored { from, to, left: signed(n8(d, at + 2)), up: signed(n8(d, at + 3)), wide: n8(d, at + 4).to_f32() })
+    }
+    .None
+}
+
+/// The longest part of a cluster that the font has a picture for.
+pub fn EmojiFont.find(f: EmojiFont, c: Cluster) -> Emoji {
+    let parts: Vec<u32> = []
+    for cp in c.chars {
+        let .Some(g) = f.glyphs.lookup(cp) else { break }
+        parts.push(g)
+    }
+    let i: u64 = c.ends.len()
+    while i > 0 {
+        i -= 1
+        let (n, to) = c.ends[i]
+        if n > parts.len() { continue }
+        let glyph: u32 = joined(f, parts[..n])
+        if glyph != 0 && stored(f, glyph) is .Some(s) { return Emoji { glyph, to, wide: s.wide / f.em } }
+    }
+    Emoji {}
+}
+
+/// A glyph's picture for text of `size` pixels, and how far its top is above the baseline.
+pub fn EmojiFont.draw(f: EmojiFont, glyph: u32, size: f32) -> Option<(image.Image, f32)> {
+    let .Some(s) = stored(f, glyph) else { return .None }
+    let full: image.Image = image.png_decode(f.data[s.from..s.to], image.Caps.default(), .Libpng) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    let k: f32 = size / f.em
+    let w: u32 = std.num.max((full.w.to_f32() * k).round().to_u32(), 1)
+    let h: u32 = std.num.max((full.h.to_f32() * k).round().to_u32(), 1)
+    // The graphics card has no smaller versions of a picture, so it is shrunk to its exact size here.
+    let small: image.Image = image.resize(full, w, h) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    .Some((small, s.up * k))
+}

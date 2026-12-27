@@ -1,0 +1,180 @@
+/// The MCP server: lets an agent list, read, search, create and edit notes over `POST /mcp`.
+///
+/// `mcp.Session` expects a long-lived connection. HTTP requests here are independent, so each one
+/// gets a fresh session that has already been through the handshake.
+namespace pad
+
+priv const MAX_HITS: u64 = 50
+
+@derive(std.Json) priv struct IdArgs { id: str }
+@derive(std.Json) priv struct CreateArgs { text: str, group: Option<str> = .None }
+@derive(std.Json) priv struct MoveArgs { id: str, group: str }
+@derive(std.Json) priv struct QueryArgs { query: str }
+@derive(std.Json) priv struct AppendArgs { id: str, text: str }
+@derive(std.Json) priv struct EditArgs { id: str, old_text: str, new_text: str }
+
+/// Why a tool call did not work, in words for the model.
+priv struct ToolFault { message: str }
+
+/// Tells every open client that a note changed.
+pub fn announce(id: str, version: u64) needs { http.SseHub } {
+    let _ = http.SseHub.publish(NOTES_TOPIC, http.SseFrame.data("{\"id\":\"$id\",\"version\":$version}"))
+}
+
+pub fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out: str = ""
+    for b in std.sys.Random.bytes(bytes)? { out.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    out
+}
+
+priv fn schema(props: str, required: str) -> mcp.Schema fails { mcp.Error } {
+    mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$props},\"required\":[$required],\"additionalProperties\":false}")?
+}
+
+priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let id: str = "\"id\":{\"type\":\"string\",\"description\":\"The note's id, from list_notes or search_notes\"}"
+    let reads = mcp.Tool.Annotations { read_only_hint: .Some(true) }
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new("list_notes", "List every note with its id, its group in brackets if it has one, and its title, newest first.", mcp.Schema.empty_object()).with_annotations(reads.clone()),
+        mcp.Tool.new("read_note", "Read one note's full Markdown.", schema(id, "\"id\"")?).with_annotations(reads.clone()),
+        mcp.Tool.new("search_notes", "Find lines containing the query, ignoring case. Returns the note id and the line.", schema("\"query\":{\"type\":\"string\"}", "\"query\"")?).with_annotations(move reads),
+        mcp.Tool.new("create_note", "Create a note from Markdown. The first line is its title. LaTeX between dollar signs and mermaid code blocks are drawn. It can go straight into a group, which need not exist yet.", schema("\"text\":{\"type\":\"string\"},\"group\":{\"type\":\"string\"}", "\"text\"")?),
+        mcp.Tool.new("append_to_note", "Add Markdown to the end of a note.", schema("$id,\"text\":{\"type\":\"string\"}", "\"id\",\"text\"")?),
+        mcp.Tool.new("edit_note", "Replace old_text with new_text. old_text must occur exactly once in the note.", schema("$id,\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}", "\"id\",\"old_text\",\"new_text\"")?),
+        mcp.Tool.new("move_note", "Put a note in a group. The group need not exist yet. An empty name takes the note out of its group.", schema("$id,\"group\":{\"type\":\"string\"}", "\"id\",\"group\"")?),
+    ])?
+}
+
+/// Saves `text` over the version just read. Requests run one at a time, so it cannot be stale.
+priv fn write_note(id: str, base: u64, text: str, group: Option<str>) -> u64
+    needs { Notes, http.SseHub, std.sys.Random } fails { ToolFault }
+{
+    let done: Pushed = try {
+        // The editor only knows "\n", so other line ends would shift its positions.
+        Notes.push(id, base, random_hex(8)?, text.replace("\r\n", "\n"), group)?
+    } catch {
+        BadId { .. } => fail ToolFault { message: "That is not a note id." },
+        std.sys.IoError { kind, .. } => fail ToolFault { message: "The note could not be saved: $kind" },
+        std.os.Errno { .. } => fail ToolFault { message: "The server has no randomness source." },
+    }
+    match done {
+        .Accepted(version) => { announce(id, version); version }
+        .Stale { .. } => fail ToolFault { message: "The note changed meanwhile. Read it again and retry." }
+    }
+}
+
+priv fn find_note(id: str) -> Note needs { Notes } fails { ToolFault } {
+    let note: Note = Notes.read(id) catch {
+        NotFound { .. } => fail ToolFault { message: "There is no note with the id $id." },
+    }
+    if note.deleted { fail ToolFault { message: "That note was deleted." } }
+    note
+}
+
+/// How often `needle` occurs in `text`, counting up to 2.
+pub fn occurrences(text: str, needle: str) -> u64 {
+    let first: u64 = text.find(needle) catch { NotFound { .. } => return 0 }
+    let rest: u64 = first + needle.len()
+    if rest >= text.len() { return 1 }
+    if text[rest..].contains(needle) { 2 } else { 1 }
+}
+
+priv fn run_tool(call: mcp.Tool.Call) -> str
+    needs { Notes, http.SseHub, std.sys.Random } fails { ToolFault, std.json.Bad }
+{
+    match call.name {
+        "list_notes" => {
+            let out: str = ""
+            for head in Notes.list() { out.push("${head.id}  ${if head.group.is_empty() { "" } else { "[${head.group}] " }}${head.title}\n") }
+            if out.is_empty() { "There are no notes yet." } else { out }
+        }
+        "read_note" => find_note(call.decode<IdArgs>()?.id)?.text
+        "search_notes" => search(call.decode<QueryArgs>()?.query)
+        "create_note" => {
+            let args = call.decode<CreateArgs>()?
+            let id: str = random_hex(8) catch { std.os.Errno { .. } => fail ToolFault { message: "The server has no randomness source." } }
+            let _ = write_note(id, 0, args.text, args.group)?
+            "Created note $id."
+        }
+        "append_to_note" => {
+            let args = call.decode<AppendArgs>()?
+            let note = find_note(args.id)?
+            let gap: str = if note.text.is_empty() || note.text.ends_with("\n\n") { "" } else if note.text.ends_with("\n") { "\n" } else { "\n\n" }
+            let _ = write_note(note.id, note.version, "${note.text}$gap${args.text}", .None)?
+            "Added to the note."
+        }
+        "edit_note" => {
+            let args = call.decode<EditArgs>()?
+            let note = find_note(args.id)?
+            if args.old_text.is_empty() { fail ToolFault { message: "old_text is empty." } }
+            match occurrences(note.text, args.old_text) {
+                0 => fail ToolFault { message: "old_text is not in the note." }
+                1 => {
+                    let _ = write_note(note.id, note.version, note.text.replace(args.old_text, args.new_text), .None)?
+                    "Edited the note."
+                }
+                _ => fail ToolFault { message: "old_text occurs more than once. Include more of the text around it." }
+            }
+        }
+        "move_note" => {
+            let args = call.decode<MoveArgs>()?
+            let note = find_note(args.id)?
+            let _ = write_note(note.id, note.version, note.text, .Some(args.group.clone()))?
+            if args.group.trim().is_empty() { "The note is in no group now." } else { "Moved the note to ${clean_group(args.group)}." }
+        }
+        _ => fail ToolFault { message: "There is no tool called ${call.name}." }
+    }
+}
+
+priv fn search(query: str) -> str needs { Notes } {
+    let needle: str = query.trim().lower()
+    if needle.is_empty() { return "The query is empty." }
+    let out: str = ""
+    let hits: u64 = 0
+    for head in Notes.list() {
+        let note: Note = Notes.read(head.id) catch { NotFound { .. } => continue }
+        for line in note.text.lines() {
+            if !line.lower().contains(needle) { continue }
+            out.push("${note.id}  ${line.trim()}\n")
+            hits += 1
+            if hits == MAX_HITS { return out }
+        }
+    }
+    if out.is_empty() { "Nothing matches." } else { out }
+}
+
+/// Whether `message` opens a handshake itself, or uses the newer protocol that has none.
+priv fn is_self_contained(message: str) -> bool {
+    let value = std.json.Value.parse(message) catch { std.json.Bad { .. } => return true }
+    if value.get_view("method") is .Some(method) && method.as_str() == .Some("initialize") { return true }
+    let .Some(params) = value.get_view("params") else { return false }
+    let .Some(meta) = params.get_view("_meta") else { return false }
+    meta.get_view("io.modelcontextprotocol/protocolVersion") is .Some(_)
+}
+
+/// Answers one JSON-RPC message. `.None` means it was a notification and needs no answer.
+pub fn answer_mcp(message: str) -> Option<str>
+    needs { Notes, http.SseHub, std.sys.Random } fails { mcp.Error }
+{
+    let config = mcp.Session.Config.new("pad", "0.1.0")
+    config.instructions = .Some("A shared Markdown scratchpad. The user sees your edits appear live.")
+    let session = mcp.Session.new(move config, catalog()?)?
+    if !is_self_contained(message) {
+        let _ = session.feed("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"http\",\"version\":\"1\"}}}")
+        let _ = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        let _ = session.take_outbound()
+    }
+    if session.feed(message) is .Some(.CallTool(call)) {
+        let result: mcp.Tool.Result = try {
+            mcp.Tool.Result.text(run_tool(call)?)
+        } catch {
+            ToolFault { message: why } => mcp.Tool.Result.error(why),
+            std.json.Bad { .. } => mcp.Tool.Result.error("The arguments do not match the tool's schema."),
+        }
+        let _ = session.reply_tool(call.id, move result)
+    }
+    for out in session.take_outbound() {
+        return .Some(out.bytes.to_str() ?? "")
+    }
+    .None
+}

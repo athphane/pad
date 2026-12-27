@@ -1,0 +1,63 @@
+namespace desk
+
+/// The line with each styled run written as `text{styles}` and markers left out.
+priv fn shown(line: str) -> str {
+    let out: str = ""
+    for s in read_inline(line, 0).spans {
+        if (s.style & MARK) != 0 { continue }
+        out.push(line[s.from..s.to])
+        let tag: str = ""
+        if (s.style & BOLD) != 0 { tag.push("b") }
+        if (s.style & ITALIC) != 0 { tag.push("i") }
+        if (s.style & CODE) != 0 { tag.push("c") }
+        if (s.style & STRIKE) != 0 { tag.push("s") }
+        if (s.style & LINK) != 0 { tag.push("l") }
+        if (s.style & MATH) != 0 { tag.push("m") }
+        if !tag.is_empty() { out.push("{"); out.push(tag); out.push("}") }
+    }
+    out
+}
+
+test "emphasis is paired" {
+    assert shown("a **b** *c* ~~d~~") == "a b{b} c{i} d{s}"
+    assert shown("***both***") == "both{bi}"
+    assert shown("**a *b* c**") == "a {b}b{bi} c{b}"
+    assert shown("snake_case_name and 2 * 3 * 4") == "snake_case_name and 2 * 3 * 4"
+    assert shown("_it_ **open") == "it{i} **open"
+    assert shown(r"\*not\*") == "*not*"
+}
+
+test "code, math and links" {
+    assert shown("`a*b*` ``x`y``") == "a*b*{c} x`y{c}"
+    assert shown(r"$x^2$ costs $5 and $6") == r"x^2{m} costs $5 and $6"
+    assert shown("[a **b**](https://x.y/z) end") == "a {l}b{bl} end"
+    assert shown("see https://a.b/c_d_e. ok") == "see https://a.b/c_d_e{l}. ok"
+    assert shown("[bad](javascript:alert)") == "[bad](javascript:alert)"
+    assert read_inline("[t](http://a.b \"title\")", 0).links == ["http://a.b"]
+}
+
+test "lines and blocks" {
+    let p: Page = read_page("# T\n\n```mermaid\ngraph TD\n```\n$$$$\nx\n$$$$\n| a | b |\n|---|---|\n| 1 | 2 |\n---\n- [ ] do\n```js\n# no")
+    assert p.lines[0].kind == .Heading(1)
+    assert p.blocks.len() == 3
+    assert p.blocks[0].kind == .Mermaid && p.blocks[0].first == 2 && p.blocks[0].last == 4
+    assert p.blocks[1].kind == .Formula && p.blocks[2].kind == .Table && p.blocks[2].last == 10
+    assert p.lines[11].kind == .Rule && p.lines[12].kind == .Item
+    assert p.lines[13].kind == .Fence && p.lines[14].kind == .Code
+    assert cells(r"| a \| b | c |", 0).len() == 2
+}
+
+test "unfinished markup never traps" {
+    let whole: str = r"# a **b *c `d` $e$ [f](http://g.h/i) ~~j~~ | k | \ _l_ https://m.n (o) é日 ``` $$ - [x] >"
+    for i in 0..whole.len() + 1 {
+        for j in i..whole.len() + 1 {
+            if !whole.is_char_boundary(i) || !whole.is_char_boundary(j) { continue }
+            let part: str = whole[i..j]
+            let spans: Vec<Span> = read_inline(part, 0).spans
+            let at: u64 = 0
+            for s in spans { assert s.from == at; at = s.to }
+            assert at == part.len()
+            let _ = read_page("$part\n$part")
+        }
+    }
+}

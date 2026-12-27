@@ -1,0 +1,271 @@
+/// Tables, block formulas and diagrams.
+namespace desk
+
+/// Lays out a block, or gives nothing when its source has a mistake, in which case it is shown as written.
+pub fn lay_block(kind: BlockKind, source: str, width: f32, look: Look) -> Result<Lay, str> needs { Ruler } {
+    match kind {
+        .Table => .Ok(lay_table(source, width, look))
+        .Formula => {
+            let .Some(box) = formula(source, BODY * 1.2, true) else { return .Err("This is not valid LaTeX.") }
+            if box.width > width {
+                if formula(source, BODY * 1.2 * std.num.max(width / box.width, 0.4), true) is .Some(small) { box = small }
+            }
+            let lay = Lay {}
+            place_math(mut lay, box, std.num.max((width - box.width) / 2.0, 0.0), 12.0 + box.height, look.ink)
+            lay.h = box.height + box.depth + 24.0
+            .Ok(lay)
+        }
+        .Mermaid => lay_diagram(source, width, look)
+    }
+}
+
+// Tables
+
+priv const CELL_PAD: f32 = 12.0
+
+priv fn lay_table(source: str, width: f32, look: Look) -> Lay needs { Ruler } {
+    let lay = Lay {}
+    let rows: Vec<Vec<(u64, u64)>> = []
+    let at: u64 = 0
+    loop {
+        let end: u64 = line_end(source, at)
+        rows.push(cells(source[at..end], at))
+        if end >= source.len() { break }
+        at = end + 1
+    }
+    let cols: u64 = rows[0].len()
+    // The second row only says how columns line up.
+    let sides: Vec<u8> = []
+    for c in rows[1] {
+        let t: str = source[c.0..c.1]
+        sides.push(if t.ends_with(":") { if t.starts_with(":") { 1 } else { 2 } } else { 0 })
+    }
+    let natural: Vec<f32> = [0.0f32 for _ in 0..cols]
+    let least: Vec<f32> = [0.0f32 for _ in 0..cols]
+    for r in 0..rows.len() {
+        if r == 1 { continue }
+        for c in 0..std.num.min(cols, rows[r].len()) {
+            let scratch = Lay {}
+            let base = Base { size: 16.0, bold: r == 0, color: look.ink }
+            let atoms: Vec<Atom> = inline_atoms(mut scratch, source[..rows[r][c].1], rows[r][c].0, false, base, look)
+            let w: f32 = 0.0
+            for a in atoms { w += a.w; least[c] = std.num.max(least[c], std.num.min(a.w, 160.0)) }
+            natural[c] = std.num.max(natural[c], w)
+        }
+    }
+    let widths: Vec<f32> = share(natural, least, width - cols.to_f32() * CELL_PAD * 2.0)
+    let total: f32 = 0.0
+    for w in widths { total += w + CELL_PAD * 2.0 }
+    let y: f32 = 6.0
+    for r in 0..rows.len() {
+        if r == 1 { continue }
+        let x: f32 = 0.0
+        let low: f32 = y + 36.0
+        for c in 0..std.num.min(cols, rows[r].len()) {
+            let base = Base { size: 16.0, bold: r == 0, color: look.ink }
+            let atoms: Vec<Atom> = inline_atoms(mut lay, source[..rows[r][c].1], rows[r][c].0, false, base, look)
+            let first: u64 = lay.rows.len()
+            let bars: u64 = lay.bars.len()
+            let hits: u64 = lay.hits.len()
+            let marks: u64 = lay.marks.len()
+            let inks: u64 = lay.inks.len()
+            let end: f32 = flow(mut lay, move atoms, Frame { x: x + CELL_PAD, y: y + 5.0, w: widths[c], line: 26.0, from: rows[r][c].0, to: rows[r][c].1 }, base, look)
+            low = std.num.max(low, end + 5.0)
+            if c < sides.len() && sides[c] != 0 && lay.rows.len() == first + 1 {
+                let row: Row = lay.rows[first]
+                let used: f32 = 0.0
+                for k in row.first..row.last { used += lay.pieces[k].w }
+                let dx: f32 = std.num.max(widths[c] - used, 0.0) * if sides[c] == 1 { 0.5 } else { 1.0 }
+                for k in row.first..row.last { lay.pieces[k].x += dx }
+                for k in bars..lay.bars.len() { lay.bars[k].at.x += dx }
+                for k in hits..lay.hits.len() { lay.hits[k].at.x += dx }
+                for k in marks..lay.marks.len() { lay.marks[k].x += dx }
+                for k in inks..lay.inks.len() { lay.inks[k].a.x += dx; lay.inks[k].b.x += dx; lay.inks[k].c.x += dx }
+                lay.rows[first].x += dx
+            }
+            x += widths[c] + CELL_PAD * 2.0
+        }
+        y = low
+        lay.bars.push(Bar { at: ui.Rect.new(0.0, y, total, if r == 0 { 2.0 } else { 1.0 }), fill: look.line })
+        y += 1.0
+    }
+    lay.h = y + 8.0
+    lay
+}
+
+/// Shares `room` between columns: as wide as they want if that fits, else the wide ones give way.
+priv fn share(natural: Vec<f32>, least: Vec<f32>, room: f32) -> Vec<f32> {
+    let want: f32 = 0.0
+    for w in natural { want += w }
+    if want <= room { return natural.clone() }
+    let out: Vec<f32> = [0.0f32 for _ in 0..natural.len()]
+    let fixed: Vec<bool> = [false for _ in 0..natural.len()]
+    let left: f32 = room
+    let count: u64 = natural.len()
+    loop {
+        let each: f32 = left / std.num.max(count, 1).to_f32()
+        let changed: bool = false
+        for i in 0..natural.len() {
+            if !fixed[i] && natural[i] <= each {
+                out[i] = natural[i]
+                fixed[i] = true
+                left -= natural[i]
+                count -= 1
+                changed = true
+            }
+        }
+        if changed && count > 0 { continue }
+        for i in 0..natural.len() { if !fixed[i] { out[i] = std.num.max(each, least[i]) } }
+        break
+    }
+    out
+}
+
+// Diagrams
+
+/// How wide each character of a diagram's source is, in each face, at 16 points. A diagram's layout
+/// cannot call the window itself, so this is measured before.
+priv struct Measured { chars: Map<u32, f32> }
+
+priv const FACES: [u8; 4] = [0, ui.FACE_BOLD, FACE_ITALIC, ui.FACE_MONO]
+
+priv fn diagram_face(f: mermaid.FontSpec) -> u8 {
+    if f.mono { ui.FACE_MONO } else if f.weight >= 600 { ui.FACE_BOLD } else if f.italic { FACE_ITALIC } else { 0 }
+}
+
+priv fn measure_chars(source: str) -> Measured needs { Ruler } {
+    let m = Measured { chars: Map.new() }
+    for text in [source.clone(), " …%0123456789[]"] {
+        let at: u64 = 0
+        while at < text.len() {
+            let end: u64 = at + 1
+            while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+            let cp: u32 = scalar(text, at, end)
+            if m.chars.get_view(cp * 32) is .None {
+                // An emoji is as wide as its picture, and what holds one together takes no room.
+                let picture: f32 = emoji_at(text, at, text.len()).wide * 16.0
+                let glue: bool = cp == 0x200D || cp == 0xFE0F || cp == 0x20E3
+                for face in FACES { m.chars.insert(cp * 32 + face.to_u32(), if glue { 0.0 } else if picture > 0.0 { picture } else { Ruler.width(text[at..end].clone(), 16.0, face) }) }
+            }
+            at = end
+        }
+    }
+    m
+}
+
+impl mermaid.TextMeasure for Measured {
+    fn measure_line(m: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        let face: u32 = diagram_face(font).to_u32()
+        let w: f32 = 0.0
+        let at: u64 = 0
+        while at < text.len() {
+            let end: u64 = at + 1
+            while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+            w += if m.chars.get_view(scalar(text, at, end) * 32 + face) is .Some(c) { c.to_owned() } else { 9.0 }
+            at = end
+        }
+        mermaid.TextBox { w: w * font.size_pt / 16.0, h: font.size_pt * 1.4 }
+    }
+    fn measure_wrap(m: Self, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox {
+        let widest: f32 = 0.0
+        let lines: f32 = 1.0
+        let x: f32 = 0.0
+        let space: f32 = m.measure_line(" ", font).w
+        for word in text.split(" ") {
+            let w: f32 = m.measure_line(word, font).w
+            if x > 0.0 && x + space + w > max_w { lines += 1.0; x = 0.0 }
+            x += if x > 0.0 { space + w } else { w }
+            widest = std.num.max(widest, x)
+        }
+        mermaid.TextBox { w: std.num.min(widest, max_w), h: lines * font.size_pt * 1.4, wrapped: lines > 1.0 }
+    }
+}
+
+priv fn paint(c: ui.Color) -> color.Rgba { color.Rgba { r: c.r, g: c.g, b: c.b, a: c.a } }
+priv fn unpaint(c: color.Rgba) -> ui.Color { ui.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
+
+priv fn mistake(e: mermaid.Error) -> str {
+    match e {
+        .Empty => "The diagram is empty."
+        .UnsupportedDiagram { header, .. } => "This app cannot draw “$header” diagrams."
+        .Syntax { line, message, .. } => "Line $line: $message"
+        .LimitExceeded { .. } => "The diagram is too big to draw."
+    }
+}
+
+priv fn lay_diagram(source: str, width: f32, look: Look) -> Result<Lay, str> needs { Ruler } {
+    let given: mermaid.Style = if look.dark { mermaid.Style.dark() } else { mermaid.Style.light() }
+    let style = mermaid.Style {
+        text: paint(look.ink), muted: paint(look.quiet), surface: paint(look.ground), surface_border: paint(look.line),
+        node_fill: paint(look.raised), node_border: paint(look.quiet), line: paint(look.quiet), cluster_fill: paint(look.ground),
+        cluster_border: paint(look.line), label_bg: paint(look.ground), font_pt: 15.0, edge_font_pt: 13.0, title_font_pt: 16.0,
+        max_width: width, padding: 8.0, ..given
+    }
+    let m: Measured = measure_chars(source)
+    let scene: mermaid.Scene = try { mermaid.layout_with(mermaid.parse(source)?, style, m)? } catch { e => return .Err(mistake(e)) }
+    let k: f32 = std.num.min(width / std.num.max(scene.width, 1.0), 1.0)
+    let dx: f32 = std.num.max((width - scene.width * k) / 2.0, 0.0)
+    let dy: f32 = 8.0
+    let lay = Lay { h: scene.height * k + dy * 2.0 }
+    for f in scene.fills {
+        match f {
+            .Rect { x, y, w, h, radius, corners, color, .. } => {
+                let r: f32 = match corners { .Rounded => radius, .Sharp => 0.0, .Capsule | .Circle => std.num.min(w, h) / 2.0 }
+                lay.bars.push(Bar { at: ui.Rect.new(dx + x * k, dy + y * k, w * k, h * k), fill: unpaint(color), radius: r * k })
+            }
+            .Tris { from, len, color, .. } => {
+                for i in from.to_u64()..(from + len).to_u64() {
+                    let t: mermaid.SceneTri = scene.tris[i]
+                    lay.tris.push(Tri { a: spot(t.a, k, dx, dy), b: spot(t.b, k, dx, dy), c: spot(t.c, k, dx, dy), color: unpaint(color), flags: t.sharp_bits })
+                }
+            }
+        }
+    }
+    for s in scene.strokes {
+        let kind: InkKind = match s.kind { .Line => .Line, .QuadBezier => .Curve, .Arc => .Arc }
+        let caps: u32 = (if s.round_cap { ui.CAP_ROUND } else { 0 }) | if s.dash_period > 0.0 { ui.CAP_DASH } else { 0 }
+        let pen = ui.canvas.StrokeStyle { width: std.num.max(s.width * k, 1.0), ink: unpaint(s.color), dash_period: s.dash_period * k, dash_duty: s.dash_duty, caps }
+        if s.kind is .Arc {
+            lay.inks.push(Ink { kind, a: spot(s.p0, k, dx, dy), c: ui.canvas.Pt.new(s.ctrl.x, s.ctrl.y), b: ui.canvas.Pt.new(s.p1.x * k, 0.0), style: pen })
+            continue
+        }
+        lay.inks.push(Ink { kind, a: spot(s.p0, k, dx, dy), c: spot(s.ctrl, k, dx, dy), b: spot(s.p1, k, dx, dy), style: pen })
+    }
+    for l in scene.labels {
+        let size: f32 = l.font.size_pt * k
+        let face: u8 = diagram_face(l.font)
+        let lines: Vec<str> = wrap_label(l.text, l.font, l.w)
+        let (asc, desc) = Ruler.reach(size, face)
+        let line: f32 = size * 1.4
+        let y: f32 = dy + (l.y + l.h / 2.0) * k - line * lines.len().to_f32() / 2.0
+        for t in lines {
+            let w: f32 = title_width(t, size, face)
+            let x: f32 = dx + match l.align { .Left => l.x * k, .Center => (l.x + l.w / 2.0) * k - w / 2.0, .Right => (l.x + l.w) * k - w }
+            for b in bits(t) {
+                let wide: f32 = if b.emoji.glyph != 0 { b.emoji.wide * size } else { Ruler.width(b.text, size, face) }
+                lay.marks.push(Piece { x, base: y + (line - asc - desc) / 2.0 + asc, w: wide, text: b.text.clone(), size, face, color: unpaint(l.color), from: 0, to: 0, emoji: b.emoji.glyph })
+                x += wide
+            }
+            y += line
+        }
+    }
+    .Ok(lay)
+}
+
+priv fn wrap_label(text: str, f: mermaid.FontSpec, width: f32) -> Vec<str> needs { Ruler } {
+    let out: Vec<str> = []
+    for part in text.split("\n") {
+        let line: str = ""
+        for word in part.split(" ") {
+            let longer: str = if line.is_empty() { word.clone() } else { "$line $word" }
+            if !line.is_empty() && Ruler.width(longer, f.size_pt, diagram_face(f)) > width + 1.0 {
+                out.push(line.clone())
+                line = word.clone()
+            } else { line = longer }
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn spot(p: mermaid.Pt, k: f32, dx: f32, dy: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(dx + p.x * k, dy + p.y * k) }

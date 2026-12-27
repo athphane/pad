@@ -1,0 +1,101 @@
+namespace desk
+
+priv fn typed(text: str, caret: u64) -> Doc { Doc { text: text.clone(), sel: Sel.at(caret) } }
+
+test "typing is undone in one go and redone" {
+    let d = Doc {}
+    for c in ["h", "e", "y"] { d.put(c, .Typing, 5) }
+    d.put("!", .Typing, 9_000_000_000)
+    assert d.text == "hey!"
+    assert d.undo() && d.text == "hey" && d.sel == Sel.at(3)
+    assert d.undo() && d.text == ""
+    assert !d.undo()
+    assert d.redo() && d.text == "hey"
+    assert d.redo() && d.text == "hey!" && d.sel == Sel.at(4)
+    d.erase(false, 1)
+    d.erase(false, 2)
+    d.erase(false, 3)
+    assert d.text == "h"
+    assert d.undo() && d.text == "hey!"
+}
+
+test "undo leaves another device's edit alone" {
+    let d = Doc.open("one two")
+    d.sel = Sel.at(7)
+    d.put(" mine", .Typing, 0)
+    d.merge([Splice { from: 0, to: 3, insert: "ONE!" }, Splice { from: 12, to: 12, insert: " theirs" }])
+    assert d.text == "ONE! two mine theirs"
+    assert d.sel == Sel.at(13)
+    assert d.undo() && d.text == "ONE! two theirs"
+    assert d.redo() && d.text == "ONE! two mine theirs"
+}
+
+test "undo that another device overwrote is dropped" {
+    let d = Doc.open("")
+    d.put("abc def", .Never, 0)
+    d.merge([Splice { from: 2, to: 5, insert: "X" }])
+    assert d.text == "abXef"
+    assert !d.undo() && d.text == "abXef"
+}
+
+test "enter carries lists on and ends them" {
+    let d = typed("- [x] done", 10)
+    d.enter(false, 0)
+    assert d.text == "- [x] done\n- [ ] " && d.sel.caret == d.text.len()
+    d.enter(false, 0)
+    assert d.text == "- [x] done\n"
+    let n = typed("  9. nine", 9)
+    n.enter(false, 0)
+    assert n.text == "  9. nine\n  10. "
+    let q = typed("> quote", 7)
+    q.enter(false, 0)
+    assert q.text == "> quote\n> "
+    let code = typed("    if x {", 10)
+    code.enter(false, 0)
+    assert code.text == "    if x {\n    "
+}
+
+test "erasing, indenting and marking" {
+    let d = typed("- item", 2)
+    d.erase(false, 0)
+    assert d.text == "item"
+    let e = typed("a👩‍👩‍👧b", 19)
+    e.erase(false, 0)
+    assert e.text == "ab"
+    let i = Doc { text: "- a\n- b", sel: Sel { anchor: 0, caret: 7 } }
+    i.indent(false, 0)
+    assert i.text == "  - a\n  - b" && i.sel.caret == 11
+    i.indent(true, 0)
+    assert i.text == "- a\n- b"
+    let w = typed("some word here", 7)
+    w.wrap("**", 0)
+    assert w.text == "some **word** here"
+    w.wrap("**", 0)
+    assert w.text == "some word here"
+    let t = typed("- [ ] do", 8)
+    t.tick(0, 0)
+    assert t.text == "- [x] do" && t.sel.caret == 8
+}
+
+test "an answer is one undo step and follows edits around it" {
+    let d = Doc { text: "Plan:\nend", sel: Sel.at(6) }
+    d.target = .Some(d.sel)
+    d.answer("one ", 0)
+    assert d.sel.caret == 10
+    d.merge([Splice { from: 0, to: 0, insert: "# " }])
+    d.answer("two\n", 90_000_000_000)
+    assert d.text == "# Plan:\none two\nend"
+    d.end_step()
+    assert d.undo() && d.text == "# Plan:\nend"
+}
+
+test "how long ago reads as words" {
+    let m: i64 = 60_000
+    let now: i64 = 1_800_000_000_000
+    assert ago(now, now) == "just now" && ago(now + 5 * m, now) == "just now"
+    assert ago(now - m, now) == "1 minute ago" && ago(now - 59 * m, now) == "59 minutes ago"
+    assert ago(now - 60 * m, now) == "1 hour ago" && ago(now - 23 * 60 * m, now) == "23 hours ago"
+    assert ago(now - 25 * 60 * m, now) == "yesterday" && ago(now - 3 * 1_440 * m, now) == "3 days ago"
+    assert ago(now - 21 * 1_440 * m, now) == "3 weeks ago" && ago(now - 90 * 1_440 * m, now) == "2 months ago"
+    assert ago(now - 400 * 1_440 * m, now) == "1 year ago"
+}

@@ -1,0 +1,146 @@
+namespace desk
+
+priv fn merged(base: str, mine: str, theirs: str) -> str { spliced(mine, incoming(base, mine, theirs)) }
+
+test "merge keeps both sides" {
+    assert merged("one two three", "one 2 three", "one two three four") == "one 2 three four"
+    assert merged("a\nb\nc\n", "a\nB\nc\n", "x\na\nb\nc\n") == "x\na\nB\nc\n"
+    // Both add at the same place.
+    assert merged("start", "start mine", "start theirs") == "start mine theirs"
+    // Both make the same edit.
+    assert merged("colour", "color", "color") == "color"
+    assert merged("the cat sat", "the dog sat", "the dog sat down") == "the dog sat down"
+}
+
+test "merge deletes what either side deleted and keeps text typed inside it" {
+    assert merged("keep this drop this", "keep this", "keep this drop this!") == "keep this!"
+    let out: str = merged("one two three four five", "one two NEW three four five", "one five")
+    assert out.contains("NEW") && !out.contains("three") && !out.contains("two")
+}
+
+test "splices respect line ends and odd bytes" {
+    let a: str = "x\r\ny\u{1}z\n\n"
+    let b: str = "x\ny\u{1}q\n"
+    assert spliced(a, splices(a, b)) == b
+    assert spliced("", splices("", "é日本")) == "é日本"
+    assert splices("é a", "è a") == [Splice { from: 0, to: 2, insert: "è" }]
+}
+
+test "a note the server does not know is pushed again, not dropped" {
+    let n = NoteSync { saved: Saved { id: "n", version: 4, base: "kept", text: "kept" }, stale: true }
+    assert n.next("p1", true) == .Some(.Pull)
+    assert n.pulled(.None).is_empty()
+    assert n.next("p2", true) == .Some(.Push { base: 0, push: "p2", text: "kept", group: .Some("") })
+}
+
+/// The server's rules, in memory.
+priv struct TestServer { version: u64 = 0, text: str = "", group: str = "", seen: Vec<Pending> = [], calls: u64 = 0 }
+
+priv fn TestServer.push(mut s: TestServer, base: u64, id: str, text: str, group: str) -> Option<u64> {
+    for p in s.seen { if p.id == id { return .Some(p.base) } }
+    if s.text == text && s.group == group && s.version > 0 { return .Some(s.version) }
+    if s.version > 0 && base != s.version { return .None }
+    s.version = base + 1
+    s.text = text.clone()
+    s.group = group.clone()
+    s.seen.push(Pending { id: id.clone(), base: s.version, text: "" })
+    .Some(s.version)
+}
+
+/// Runs one device until it has nothing to do. `lose(k)` says what happens to call `k`:
+/// 0 delivered, 1 lost on the way, 2 lost on the way back.
+priv fn run_device(mut n: NoteSync, mut s: TestServer, tag: str, lose: u64 -> u64) {
+    n.stale = true
+    for _ in 0..12 {
+        s.calls += 1
+        let fate: u64 = lose(s.calls)
+        match n.next("$tag-${s.calls}", true) {
+            .None => return
+            .Some(.Pull) => {
+                if fate != 0 { n.failed(); continue }
+                let r: Option<Remote> = if s.version == 0 { .None } else { .Some(Remote { id: "n", version: s.version, text: s.text.clone(), group: .Some(s.group.clone()) }) }
+                let _ = n.pulled(r)
+            }
+            .Some(.Push { base, push, text, group }) => {
+                if fate == 1 { n.failed(); continue }
+                let got: Option<u64> = s.push(base, push, text, group ?? "")
+                if fate == 2 { n.failed(); continue }
+                match got {
+                    .Some(v) => n.pushed(v, true)
+                    .None => { let _ = n.refused(Remote { id: "n", version: s.version, text: s.text.clone(), group: .Some(s.group.clone()) }) }
+                }
+            }
+        }
+    }
+}
+
+test "a push whose answer was lost is not applied twice" {
+    let s = TestServer {}
+    let n = NoteSync { saved: Saved { id: "n", text: "hello" } }
+    run_device(mut n, mut s, "a", { k => if k == 1 { 2 } else { 0 } })
+    assert s.version == 1 && s.text == "hello"
+    assert !n.dirty(true) && n.saved.version == 1
+}
+
+test "typing while a push is out goes in the next push" {
+    let n = NoteSync { saved: Saved { id: "n", text: "a" } }
+    assert n.next("p1", true) == .Some(.Push { base: 0, push: "p1", text: "a", group: .Some("") })
+    n.saved.text = "a b"
+    assert n.next("p2", true) is .None
+    n.pushed(1, true)
+    assert n.next("p2", true) == .Some(.Push { base: 1, push: "p2", text: "a b", group: .Some("") })
+}
+
+test "three devices on bad links agree and lose no word" {
+    let seed: u64 = 7
+    for round in 0..300 {
+        let s = TestServer {}
+        let devices: Vec<NoteSync> = [NoteSync { saved: Saved { id: "n" } } for _ in 0..3]
+        let typed: Vec<str> = []
+        for step in 0..12 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let r: u64 = seed >> 33
+            let d: u64 = r % 3
+            let word: str = "w${round}x$step"
+            let text: str = devices[d].saved.text.clone()
+            let at: u64 = text.floor_char_boundary((r >> 3) % (text.len() + 1))
+            // Between words, so that no typed word is split by a later one.
+            while at < text.len() && text[at..at + 1] != " " { at += 1 }
+            devices[d].saved.text = "${text[..at]} $word${text[at..]}"
+            typed.push(word)
+            // Now and then a device moves the note as well.
+            if r % 5 == 0 { devices[d].saved.group = "g${(r >> 5) % 4}" }
+            let bits: u64 = r >> 9
+            run_device(mut devices[d], mut s, "$round-$step", { k => (bits >> (k % 16)) % 3 })
+        }
+        for _ in 0..3 { for i in 0..3 { run_device(mut devices[i], mut s, "end-$round-$i", { _ => 0 }) } }
+        for i in 0..3 {
+            assert devices[i].saved.text == s.text && devices[i].saved.group == s.group
+            assert !devices[i].dirty(true)
+        }
+        for w in typed { assert s.text.contains(w) }
+    }
+}
+
+test "a move merges like an edit" {
+    let start = Saved { id: "n", version: 1, base: "a", text: "a", group: "Old", base_group: "Old" }
+    // Moved elsewhere while the text changed here: both stay.
+    let n = NoteSync { saved: Saved { text: "a b", ..start.clone() } }
+    let _ = n.refused(Remote { id: "n", version: 2, text: "a", group: .Some("New") })
+    assert n.saved.group == "New" && n.saved.text == "a b" && n.dirty(true)
+    // Moved on both: the move made here stays and is sent.
+    let m = NoteSync { saved: Saved { group: "Mine", ..start } }
+    let _ = m.pulled(.Some(Remote { id: "n", version: 2, text: "a", group: .Some("New") }))
+    assert m.saved.group == "Mine"
+    assert m.next("p", true) == .Some(.Push { base: 2, push: "p", text: "a", group: .Some("Mine") })
+}
+
+test "a server without groups is not asked forever, and gets the group once it is replaced" {
+    let n = NoteSync { saved: Saved { id: "n", version: 1, base: "a", text: "a", group: "Work" } }
+    assert n.next("p1", true) is .Some(.Push { .. })
+    n.pushed(1, false)
+    assert n.saved.group == "Work" && n.next("p2", false) is .None && !n.dirty(false)
+    let _ = n.refused(Remote { id: "n", version: 2, text: "a" })
+    assert n.saved.group == "Work"
+    assert n.next("p3", true) == .Some(.Push { base: 2, push: "p3", text: "a", group: .Some("Work") })
+}
