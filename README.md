@@ -151,6 +151,14 @@ Deleting a note only hides it. Its file stays.
 - Mermaid diagrams other than those Blood's `mermaid` package knows show an error and their source.
 - Code is coloured by the language on its fence (```` ```php ````). A fence with no language, or one the app doesn't know, stays plain.
 
+## Fonts
+
+**Faruma** 2.0 sets the Dhivehi. It was made by Ibrahim Yasir with calligraphy by Musthafa Mohamed and help from Ahmed Asif, for the President's Office of the Maldives, © 2002. It is used widely in the Maldives and offered for download by [fonts.mv](https://fonts.mv/fonts/faruma) and the [Thaana Font Gallery](https://thaanafontgallery.com/font/faruma/), which lists it as free for personal and commercial use.
+
+The font itself comes with no licence. It says "All rights reserved", and that its English letters are Times New Roman, a trademark of Monotype. pad includes it so that Dhivehi reads as people expect, and claims no rights to it. If you hold the rights and want it removed, open an issue. If you pass pad on, check that these terms suit you.
+
+**pad-math** sets the formulas. It is made from STIX Two Math, under the [SIL Open Font License](app/fonts/OFL.txt).
+
 ## Work on it
 
 ```sh
@@ -177,7 +185,7 @@ App:
 - `app/src/doc.blood`, `editor.blood`: editing
 - `app/src/app.blood`, `draw.blood`, `main.blood`: the window
 - `app/fonts/make.py`: how the maths font was made
-- `app/fonts/faruma.ttf`, `web/fonts/faruma.woff2`: Faruma 2.0 by Ibrahim Yasir and Musthafa Mohamed, © The President's Office 2002, all rights reserved
+- `app/fonts/faruma.ttf`, `web/fonts/faruma.woff2`: [Faruma](#fonts)
 
 Web client:
 
