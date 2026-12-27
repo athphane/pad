@@ -52,10 +52,10 @@ priv fn open_url(url: str) needs { std.sys.Process, std.sys.Stdio } {
 /// on a timer instead, and what is sent to these goes nowhere.
 priv fn wake_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
     if !(std.os.target() is .Windows) { return std.sys.Unix.pair_nonblocking()? }
-    let rx = std.sys.Net.socket(.V4, .Datagram)?
+    let rx = std.sys.Net.socket(.V4, .Stream)?
     errdefer std.sys.Net.close_quiet(move rx)
     std.sys.Net.set_nonblocking(rx, true)?
-    let tx = std.sys.Net.socket(.V4, .Datagram)?
+    let tx = std.sys.Net.socket(.V4, .Stream)?
     errdefer std.sys.Net.close_quiet(move tx)
     std.sys.Net.set_nonblocking(tx, true)?
     (rx, tx)
