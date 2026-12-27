@@ -157,7 +157,17 @@ jobs:
           if ($app.WaitForExit(15000)) { throw "pad.exe quit with code $($app.ExitCode): $(Get-Content -Raw "$env:RUNNER_TEMP\pad.err")" }
           $app.Refresh()
           if ($app.MainWindowHandle -eq 0) { throw 'pad.exe runs but shows no window' }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $size = [System.Windows.Forms.SystemInformation]::PrimaryMonitorSize
+          $image = [System.Drawing.Bitmap]::new($size.Width, $size.Height)
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $size)
+          $image.Save("$env:RUNNER_TEMP\pad.png")
           Stop-Process $app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-screenshot
+          path: ${{ runner.temp }}\pad.png
+          retention-days: 7
 
       - uses: actions/upload-artifact@v7
         with:
