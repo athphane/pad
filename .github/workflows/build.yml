@@ -152,9 +152,9 @@ jobs:
       # It quits by itself within seconds if it cannot open a window.
       - name: Open the app
         run: |
-          $app = Start-Process pad-windows-x86_64\pad.exe -ArgumentList '--data', "$env:RUNNER_TEMP\pad-data" -PassThru
+          $app = Start-Process pad-windows-x86_64\pad.exe -ArgumentList '--data', "$env:RUNNER_TEMP\pad-data" -RedirectStandardError "$env:RUNNER_TEMP\pad.err" -PassThru
           $null = $app.Handle
-          if ($app.WaitForExit(15000)) { throw "pad.exe quit with code $($app.ExitCode)" }
+          if ($app.WaitForExit(15000)) { throw "pad.exe quit with code $($app.ExitCode): $(Get-Content -Raw "$env:RUNNER_TEMP\pad.err")" }
           $app.Refresh()
           if ($app.MainWindowHandle -eq 0) { throw 'pad.exe runs but shows no window' }
           Stop-Process $app
